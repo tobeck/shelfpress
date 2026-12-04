@@ -56,3 +56,74 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+  integration:
+    name: integration (live BookStack)
+    runs-on: ubuntu-latest
+    # A BookStack that never boots should fail in minutes with its logs
+    # attached, not sit until the six-hour runner limit.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      # The same compose file developers run locally, rather than Actions
+      # `services:`. Service containers cannot reuse this definition, so CI
+      # and local dev would drift — and a developer reproducing a CI failure
+      # would be running something subtly different from what failed. The
+      # port binding is 127.0.0.1, which is what the test process needs:
+      # `go test` runs on the runner host, not in a container.
+      - name: Start BookStack
+        run: make dev-up
+
+      # Seeds a token through BookStack's own models and writes the three
+      # BOOKSTACK_* variables into the job environment. No repository secret
+      # is involved anywhere: the instance is ephemeral and its credentials
+      # are generated per run, which is exactly what lets a fork PR run this
+      # job with full coverage.
+      #
+      # `make dev-up --wait` already blocked on the healthcheck, and the
+      # script waits for /status itself, so there is no bare sleep in either
+      # path.
+      - name: Seed an API token
+        run: deploy/dev/seed-token.sh >> "$GITHUB_ENV"
+
+      # -json so the next step can inspect the result, because the suite
+      # skips itself when BOOKSTACK_* are unset. A seeding step that wrote
+      # nothing would leave every test skipped and the job green, reporting
+      # "ok" for a suite that never contacted BookStack — the same
+      # looks-like-it-ran failure the harness avoids locally by printing SKIP
+      # lines a human reads. CI has no human, so it asserts instead.
+      - name: Run integration tests
+        run: |
+          set -o pipefail
+          go test -v -count=1 -tags=integration -json ./test/integration/... \
+            | tee integration.json
+
+      - name: Assert the suite actually ran
+        run: |
+          ran=$(grep -c '"Action":"pass"' integration.json || true)
+          skipped=$(grep -c '"Action":"skip"' integration.json || true)
+          echo "passed=$ran skipped=$skipped"
+          if [ "$skipped" -gt 0 ]; then
+            echo "::error::Integration tests skipped — the BOOKSTACK_* variables did not reach the test process, so nothing was verified against a live instance."
+            exit 1
+          fi
+          if [ "$ran" -eq 0 ]; then
+            echo "::error::No integration test passed. The suite must not be empty in CI."
+            exit 1
+          fi
+
+      # A CI failure you cannot diagnose without reproducing it locally
+      # defeats the point of running this here at all.
+      - name: Dump BookStack logs
+        if: failure()
+        run: make dev-logs-dump
+
+      - name: Stop BookStack
+        if: always()
+        run: make dev-clean
