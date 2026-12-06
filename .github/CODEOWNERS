@@ -1,0 +1,11 @@
+# Review ownership for shelfpress.
+#
+# One maintainer owns everything today. This file exists so that stays true
+# by default rather than by habit: with branch protection requiring a pull
+# request, GitHub requests review from the owner of every changed path
+# automatically, and a future contributor's PR cannot land without the
+# maintainer seeing it.
+#
+# Last match wins in CODEOWNERS, so the catch-all goes first.
+
+* @tobeck
