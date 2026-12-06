@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -313,4 +314,59 @@ func pageInput(bookID int, name, markdown string) bookstack.PageInput {
 func isNotFound(err error) bool {
 	var apiErr *bookstack.APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == 404
+}
+
+// scratchBook creates an empty book for round-trip probes and removes it,
+// and any page left in it, when the test ends.
+//
+// Round-trip tests work one level below the planner: they send a value
+// through the client and assert on what BookStack returns, so they need
+// somewhere to put a page but none of the shelf/tag scaffolding a sync run
+// builds.
+func scratchBook(t *testing.T, client bookstack.Client) int {
+	t.Helper()
+
+	name := "shelfpress-roundtrip " + uniqueSuffix(t)
+	book, err := client.CreateBook(testContext(t), bookInput(name))
+	if err != nil {
+		t.Fatalf("creating scratch book %q: %v", name, err)
+	}
+
+	t.Cleanup(func() {
+		// A fresh context: the test's own may already be cancelled.
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		pages, err := client.ListPages(ctx, bookstack.Filter{"filter[book_id]": strconv.Itoa(book.ID)})
+		if err != nil {
+			t.Logf("cleanup: listing pages in book %d: %v", book.ID, err)
+		}
+		for _, page := range pages {
+			if err := client.DeletePage(ctx, page.ID); err != nil && !isNotFound(err) {
+				t.Logf("cleanup: deleting page %d: %v", page.ID, err)
+			}
+		}
+		if err := client.DeleteBook(ctx, book.ID); err != nil && !isNotFound(err) {
+			t.Logf("cleanup: deleting book %d: %v", book.ID, err)
+		}
+	})
+
+	return book.ID
+}
+
+// storePage creates a page and returns it as BookStack stored it, read back
+// from the detail endpoint rather than trusted from the create response.
+func storePage(t *testing.T, client bookstack.Client, input bookstack.PageInput) bookstack.Page {
+	t.Helper()
+
+	created, err := client.CreatePage(testContext(t), input)
+	if err != nil {
+		t.Fatalf("creating page %q: %v", input.Name, err)
+	}
+
+	stored, err := client.GetPage(testContext(t), created.ID)
+	if err != nil {
+		t.Fatalf("reading back page %d: %v", created.ID, err)
+	}
+	return stored
 }

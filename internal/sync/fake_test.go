@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/tobeck/shelfpress/internal/bookstack"
 )
@@ -169,6 +170,53 @@ func (f *fakeClient) ListPages(_ context.Context, _ bookstack.Filter) ([]booksta
 	return out, nil
 }
 
+// BookStack mutates what it stores, and a fake that does not is how #22
+// shipped: the double agreed with the planner's assumptions instead of with
+// the API. These mirror the behaviour pinned by the round-trip tests in
+// test/integration/roundtrip_test.go against BookStack 26.09.3.
+//
+// maxFieldLen is where titles, tag names and tag values are silently
+// truncated.
+const maxFieldLen = 191
+
+// storedMarkdown is what BookStack returns for a body it was sent: trimmed of
+// whitespace at both ends, byte-identical in between. Trimming only the
+// trailing end is what made every document with frontmatter look changed on
+// every run (#28).
+func storedMarkdown(markdown string) string {
+	return strings.TrimSpace(markdown)
+}
+
+// storedTitle is what BookStack returns for a page name: trimmed, then
+// truncated.
+func storedTitle(name string) string {
+	return truncate(strings.TrimSpace(name), maxFieldLen)
+}
+
+// storedTags is what BookStack returns for tags it was sent: names and values
+// verbatim apart from truncation, insertion order preserved, and `order`
+// always zero because the field is ignored on input.
+func storedTags(tags bookstack.Tags) bookstack.Tags {
+	if tags == nil {
+		return nil
+	}
+	out := make(bookstack.Tags, 0, len(tags))
+	for _, tag := range tags {
+		out = append(out, bookstack.Tag{
+			Name:  truncate(tag.Name, maxFieldLen),
+			Value: truncate(tag.Value, maxFieldLen),
+		})
+	}
+	return out
+}
+
+func truncate(s string, limit int) string {
+	if len([]rune(s)) <= limit {
+		return s
+	}
+	return string([]rune(s)[:limit])
+}
+
 func (f *fakeClient) GetPage(_ context.Context, id int) (bookstack.Page, error) {
 	for _, p := range f.pages {
 		if p.ID == id {
@@ -184,8 +232,9 @@ func (f *fakeClient) CreatePage(_ context.Context, in bookstack.PageInput) (book
 	}
 	f.record("CreatePage(%s, book=%d)", in.Name, in.BookID)
 	p := bookstack.Page{
-		ID: f.id(), BookID: in.BookID, Name: in.Name,
-		Markdown: in.Markdown, Priority: in.Priority, Tags: in.Tags,
+		ID: f.id(), BookID: in.BookID, Name: storedTitle(in.Name),
+		Markdown: storedMarkdown(in.Markdown), Priority: in.Priority,
+		Tags: storedTags(in.Tags),
 	}
 	f.pages = append(f.pages, p)
 	return p, nil
@@ -195,10 +244,10 @@ func (f *fakeClient) UpdatePage(_ context.Context, id int, in bookstack.PageInpu
 	f.record("UpdatePage(%d, %s)", id, in.Name)
 	for i, p := range f.pages {
 		if p.ID == id {
-			f.pages[i].Name = in.Name
-			f.pages[i].Markdown = in.Markdown
+			f.pages[i].Name = storedTitle(in.Name)
+			f.pages[i].Markdown = storedMarkdown(in.Markdown)
 			f.pages[i].Priority = in.Priority
-			f.pages[i].Tags = in.Tags
+			f.pages[i].Tags = storedTags(in.Tags)
 			return f.pages[i], nil
 		}
 	}
