@@ -278,17 +278,28 @@ package under `internal/` knows anything about GitHub.
 // internal/bookstack
 type Client interface {
     ListShelves(ctx context.Context, f Filter) ([]Shelf, error)
+    // GetShelf: the list endpoint omits books and tags, so membership can
+    // only be read from here.
+    GetShelf(ctx context.Context, id int) (Shelf, error)
     CreateShelf(ctx context.Context, s ShelfInput) (Shelf, error)
     UpdateShelfBooks(ctx context.Context, id int, bookIDs []int) error
     ListBooks(ctx context.Context, f Filter) ([]Book, error)
     CreateBook(ctx context.Context, b BookInput) (Book, error)
     DeleteBook(ctx context.Context, id int) error
     ListPages(ctx context.Context, f Filter) ([]Page, error)
+    GetPage(ctx context.Context, id int) (Page, error)
     CreatePage(ctx context.Context, p PageInput) (Page, error)
     UpdatePage(ctx context.Context, id int, p PageInput) (Page, error)
     DeletePage(ctx context.Context, id int) error
+    // SearchPagesByTag: the list endpoints omit tags, so this is the only
+    // way to recover managed pages in one request.
+    SearchPagesByTag(ctx context.Context, name, value string) ([]Page, error)
 }
 ```
+
+The three detail/search methods are not conveniences — each exists because a
+list endpoint omits a field the planner needs, and every one of those omissions
+has caused a rewrite-everything bug (see the findings above).
 
 The planner takes a `Client` and is unit-tested against a fake; the real client is
 tested against `httptest` and, in integration tests, a live BookStack.
@@ -394,20 +405,37 @@ published image at all.
 ## Local development environment
 
 `deploy/dev/docker-compose.yml` brings up BookStack + MariaDB
-(`lscr.io/linuxserver/bookstack`, `linuxserver/mariadb`) for manual testing and
-integration tests.
+(`lscr.io/linuxserver/bookstack`, `mariadb`) for manual testing and integration
+tests. Image tags are pinned: a suite whose dependencies drift underneath it
+fails for reasons unrelated to the change under test. See
+[`deploy/dev/README.md`](../deploy/dev/README.md).
 
-**Known wrinkle:** BookStack API tokens are normally created through the web UI.
-Automated integration tests need them seeded non-interactively, so the dev setup
-provides a seed step that inserts a known token directly via BookStack's CLI/DB
-rather than expecting a human to click through. Integration tests are behind a
-`//go:build integration` tag and skip cleanly when `BOOKSTACK_URL` is unset, so
-`go test ./...` stays fast and hermetic for contributors without Docker.
+**Known wrinkle, now solved:** BookStack only issues API tokens through a
+logged-in user's profile page, which is useless in CI. `deploy/dev/seed-token.sh`
+creates one headlessly via `php artisan tinker`, driving BookStack's own models
+so the secret hashing and `api_tokens` schema stay BookStack's problem rather
+than ours. It prints three `KEY=value` lines on stdout, so it can be `eval`'d
+locally or redirected into `$GITHUB_ENV` in CI.
+
+Integration tests are behind a `//go:build integration` tag and skip cleanly
+when the `BOOKSTACK_*` variables are unset, so `go test ./...` stays fast and
+hermetic for contributors without Docker.
+
+**The skip is a trap in CI.** Unconfigured, the suite skips and `go test` exits
+0 — green, having verified nothing, which is indistinguishable from a passing
+run if token seeding silently failed. Locally a human reads the SKIP lines; CI
+has no human, so the integration job asserts on `go test -json` output that
+nothing skipped.
 
 ## CI/CD
 
 - **PR**: lint, `go vet`, unit tests with race detector, build; integration tests
-  against a composed BookStack service.
+  against a BookStack brought up from the dev compose file. CI runs *that* file
+  rather than Actions `services:` containers, so a developer reproducing a CI
+  failure runs the same definition that failed. **No repository secret is
+  involved** — the instance is ephemeral and its token is generated per run,
+  which is what lets a pull request from a fork get the same coverage as one
+  from a branch.
 - **main**: build and push multi-arch (amd64/arm64) image to GHCR as `:edge`.
 - **tag `v*`**: push `:vX.Y.Z`, `:vX.Y`, `:latest`; attach binaries to a GitHub
   Release via GoReleaser; move the floating `v1` tag for Action consumers.
@@ -422,9 +450,17 @@ milestone, live in [ROADMAP.md](ROADMAP.md). In dependency terms:
 3. `bookstack` client (shelves, books, pages, tags, paging, retry).
 4. `sync` planner, then applier.
 5. Reporting (human/json/markdown), dry run wiring.
-6. Dockerfile, `action.yml`, CI examples, GHCR publishing.
-7. Local BookStack dev env + headless token seeding + integration tests.
-8. User-facing docs, stability policy.
+6. Local BookStack dev env + headless token seeding + integration tests.
+7. Deletion and the full mapping rules, behind those tests.
+8. Dockerfile, `action.yml`, CI examples, GHCR publishing.
+9. User-facing docs, stability policy.
+
+Steps 6 and 7 were originally the other way round. Wiring up the CLI proved that
+wrong: every sync was rewriting every page, invisible to a unit suite at 91%
+coverage because the fake returned body content the real API never sends. Proof
+against a real instance now comes before deletion, which is the only
+irreversible thing shelfpress does. See the findings in
+[Reconciliation](#reconciliation) for the three defects that argument bought.
 
 ## Project hosting
 
