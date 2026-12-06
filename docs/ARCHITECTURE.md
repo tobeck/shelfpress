@@ -249,6 +249,85 @@ leading newline where it was, so every document with frontmatter — every MADR
 record, the tool's headline use case — compared unequal and was rewritten on
 every run. `normaliseBody` trims both ends.
 
+### Round-trip findings (BookStack 26.09.3)
+
+What BookStack actually does with the values shelfpress sends it, verified by
+`test/integration/roundtrip_test.go`. Each of these was an unverified
+assumption before v0.2. A failure in those tests means BookStack changed
+behaviour — re-verify the finding rather than assuming the test is flaky.
+
+**Markdown is returned verbatim except at the edges.** Whitespace is trimmed
+from both ends of the stored body; everything in between survives
+byte-for-byte — interior blank lines, trailing spaces within a line, tabs,
+four-space and tab-indented code blocks, nested list indentation, fenced
+blocks, and unicode. **CRLF is not normalised**: `\r` is stored as sent, so a
+file with Windows line endings round-trips unchanged rather than being
+rewritten every run.
+
+**A body that trims to nothing is rejected with 422**, not stored as a blank
+page (`"The markdown field is required when html is not present"`). An empty or
+whitespace-only markdown file therefore fails the sync instead of publishing an
+empty page.
+
+**Tag names and values are preserved verbatim**, case included, and so are
+slashes, spaces and unicode in a value. This is the finding that matters most:
+`sp-source` carries a repo-relative path and is how a page is matched to a file,
+so a mangled path would orphan pages on rename. It is not mangled.
+
+**Tag `order` is ignored on input.** Every tag comes back `order: 0`, and the
+array is returned in the order it was sent — not alphabetised. shelfpress must
+never encode meaning in tag order.
+
+**Duplicate and case-differing tag names are both stored.** `sp-source` and
+`SP-SOURCE` coexist on one page. `Tags.Get` matches case-insensitively and
+returns the first, so which one wins is insertion order. shelfpress never writes
+two tags of the same name, but content it adopts might.
+
+**Tag search is case-insensitive on both name and value**, and matches a value
+containing slashes exactly. `[sp-source=docs/decisions/0001-x.md]` finds the
+page; so does the same query upper-cased.
+
+**Titles are trimmed, and silently truncated at 191 characters.** Leading and
+trailing whitespace is stripped; interior tabs and unicode survive. 191
+characters store exactly, 192 truncates to 191, and **256 or more is rejected
+with 422**. The limit is in characters, not bytes: 200 multi-byte characters
+also truncate to 191.
+
+**Priority round-trips exactly**, and orders the `contents` array of
+`GET /api/books/{id}`. It does **not** order the default `/api/pages` listing,
+which returns creation order — so the `NNNN` filename prefix is not a way to
+read pages back in order. (The client has no `GetBook`; the contents-ordering
+half of this finding is documented rather than pinned by a test, because adding
+a client method to make a finding nicer is out of scope here.)
+
+#### Two defects these findings expose
+
+Both are recorded as failing-by-design assertions rather than silently fixed,
+because each fix is a design decision rather than a typo.
+
+**1. Titles over 191 characters break idempotency.** BookStack truncates the
+stored title, the planner compares the document's full title against it, they
+never match, and `update-page — title changed` is emitted on **every run** —
+a violation of rule 5, and the same shape as #22: a comparison against a value
+the API quietly rewrote. The window is 192–255 characters; over 255 fails
+loudly with a 422 instead. Proven live by `TestLongTitleBreaksIdempotency`.
+
+**2. Paths over 191 characters collide on identity.** `sp-source` is truncated
+at the same limit, so two files whose repo-relative paths agree in their first
+191 characters store the *same* identity. The planner keys its page map on that
+value, so one file silently loses its page while the other is updated twice.
+Proven live by `TestLongPathsCollideOnIdentity`.
+
+Neither is fixed in this milestone: the repair (truncate before comparing, hash
+the path, or warn and skip) changes the identity mechanism, which is a
+compatibility surface. Tracked separately.
+
+**The unit fakes now mirror all of this.** `internal/sync/fake_test.go` trims
+bodies and titles and truncates at 191 on store, because a double kinder than
+the real API is worse than no double — that is the whole lesson of #22. Making
+the fake honest immediately surfaced defect 1 above, plus one unit test that had
+encoded the kinder behaviour.
+
 ## Module layout
 
 ```

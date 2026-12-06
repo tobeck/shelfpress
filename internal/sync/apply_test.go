@@ -185,8 +185,10 @@ func TestApplyUpdatesChangedPage(t *testing.T) {
 	if updated.Name != "New Title" {
 		t.Errorf("Name = %q, want %q", updated.Name, "New Title")
 	}
-	if updated.Markdown != "new body\n" {
-		t.Errorf("Markdown = %q, want the new body", updated.Markdown)
+	// "new body" rather than "new body\n": BookStack trims whitespace from
+	// both ends of a stored body, and the fake mirrors that.
+	if updated.Markdown != "new body" {
+		t.Errorf("Markdown = %q, want %q", updated.Markdown, "new body")
 	}
 }
 
