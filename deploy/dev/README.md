@@ -20,6 +20,10 @@ make dev-clean   # stop and delete the database — back to a known-empty instan
 make dev-logs    # follow the logs
 ```
 
+`make dev-logs-dump` prints the logs once and exits instead of following them.
+CI uses it on a failure, where following would hang the job until the runner
+timeout rather than reporting what broke.
+
 `make dev-up` does not return until both containers report healthy, so a test
 run started immediately afterwards will not race BookStack's first-boot
 migrations.
@@ -111,3 +115,20 @@ URLs pointing at the wrong place.
 
 **Starting from scratch.** `make dev-clean` removes both volumes. Anything you
 created in BookStack is gone, which is usually what you want between test runs.
+
+## This compose file also runs in CI
+
+The `integration` job in [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml)
+brings up *this* file rather than Actions `services:` containers. One definition
+means a developer reproducing a CI failure runs the same thing that failed;
+service containers cannot share this file, so the two would drift — and drift
+between environments is the failure mode this milestone exists to remove.
+
+**No repository secret is involved.** The instance is ephemeral and its token is
+generated per run by `seed-token.sh`, which is what lets a pull request from a
+fork run the full integration suite. A test suite only the maintainer can run is
+a test suite that rots.
+
+The job also asserts that the suite did not skip. Without a configured instance
+the tests skip and `go test` exits 0 — green, having verified nothing. Locally a
+human reads the SKIP lines; CI has no human, so it fails instead.

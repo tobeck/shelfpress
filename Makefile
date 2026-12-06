@@ -6,7 +6,7 @@ COMPOSE := docker compose -f deploy/dev/docker-compose.yml
 BOOKSTACK_DEV_URL := http://localhost:8080
 
 .PHONY: help build test test-integration lint fmt tidy-check check clean \
-	dev-up dev-token dev-down dev-clean dev-logs
+	dev-up dev-token dev-down dev-clean dev-logs dev-logs-dump
 
 help: ## List the available targets
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -55,3 +55,8 @@ dev-clean: ## Stop the local BookStack and delete its data
 
 dev-logs: ## Follow the local BookStack logs
 	$(COMPOSE) logs -f
+
+dev-logs-dump: ## Print the local BookStack logs and exit (for CI failure output)
+	# No -f: this runs on a CI failure path, where following the logs would
+	# hang the job until the runner timeout instead of reporting the failure.
+	$(COMPOSE) logs --no-color --timestamps
