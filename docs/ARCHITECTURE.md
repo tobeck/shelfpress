@@ -136,6 +136,11 @@ A sync run lists objects carrying `sp-managed-by` + `sp-repo`, builds
 create / update / delete for free and makes the tool safe to point at a BookStack
 that also holds hand-authored content: **anything untagged is never touched.**
 
+The map is keyed by the `sp-source` value **as BookStack stores it**, which is
+truncated at 191 characters; a document's path is normalised the same way before
+lookup. The tag itself always carries the full path. See
+[Identity is compared in the stored form](#identity-is-compared-in-the-stored-form).
+
 ## Mapping repo layout to BookStack
 
 Rules applied under the configured ADR root (default `docs/decisions`):
@@ -312,15 +317,43 @@ a violation of rule 5, and the same shape as #22: a comparison against a value
 the API quietly rewrote. The window is 192–255 characters; over 255 fails
 loudly with a 422 instead. Proven live by `TestLongTitleBreaksIdempotency`.
 
-**2. Paths over 191 characters collide on identity.** `sp-source` is truncated
-at the same limit, so two files whose repo-relative paths agree in their first
-191 characters store the *same* identity. The planner keys its page map on that
-value, so one file silently loses its page while the other is updated twice.
-Proven live by `TestLongPathsCollideOnIdentity`.
+**2. Paths over 191 characters broke identity. Fixed — see below.** `sp-source`
+is truncated at the same limit, which had two consequences: a single long-path
+page was re-created *and* reported as orphaned on every run, and two paths
+agreeing within the limit collided onto one identity.
 
-Neither is fixed in this milestone: the repair (truncate before comparing, hash
-the path, or warn and skip) changes the identity mechanism, which is a
-compatibility surface. Tracked separately.
+Defect 1 is not fixed in this milestone: the repair changes how titles are
+compared and interacts with the publish-time warnings owned by v0.5. Tracked
+separately.
+
+### Identity is compared in the stored form
+
+The fix for defect 2 above. BookStack truncates `sp-source` at 191 characters,
+so identity has to be compared in the form BookStack *stores*, not the form
+shelfpress sent. `storedSource()` applies the same truncation to a document's
+path before any lookup, and the planner keys its page map on that value.
+
+Three call sites matter, and the third is the dangerous one:
+
+- the page lookup, so a long-path page is matched instead of created again;
+- the orphan check, so a long-path page is not reported as a deleted file.
+  Before the fix, a *single* long-path document produced a create **and** an
+  orphan on every run — and once pruning lands in v0.3, acting on that orphan
+  would delete the page for a file that still exists;
+- `pageTags()` still writes the **full** path. BookStack does the truncating,
+  so nothing changes in what users' instances hold and no migration is needed.
+
+Truncation is rune-aware: slicing bytes could split a multi-byte character and
+produce a key that never matches what the API returns.
+
+**A genuine collision is refused, not guessed.** Two paths agreeing within the
+first 191 characters are indistinguishable in BookStack, and no comparison can
+recover which page belongs to which file. A sync stops with
+`ErrIdentityCollision`, naming the colliding value and both page IDs, rather
+than silently publishing one file's content over another's. Hashing the path
+was rejected: it would make `sp-source` unreadable for every page in order to
+disambiguate a case that needs two paths over 191 characters sharing a prefix,
+and it would be a migration for every existing page.
 
 **The unit fakes now mirror all of this.** `internal/sync/fake_test.go` trims
 bodies and titles and truncates at 191 on store, because a double kinder than

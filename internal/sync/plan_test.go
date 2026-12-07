@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tobeck/shelfpress/internal/bookstack"
 	"github.com/tobeck/shelfpress/internal/config"
@@ -480,5 +481,107 @@ func TestNormaliseBody(t *testing.T) {
 				t.Errorf("normalise(%q)==normalise(%q) = %t, want %t", tt.a, tt.b, got, tt.same)
 			}
 		})
+	}
+}
+
+// TestStoredSource pins the normalisation identity comparisons depend on.
+func TestStoredSource(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		wantLen int
+		same    bool
+	}{
+		{"short path is unchanged", "docs/decisions/0001-x.md", 24, true},
+		{"exactly at the limit", strings.Repeat("a", MaxTagValueLen), MaxTagValueLen, true},
+		{"one over is truncated", strings.Repeat("a", MaxTagValueLen+1), MaxTagValueLen, false},
+		{"far over is truncated", strings.Repeat("a", 400), MaxTagValueLen, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := storedSource(tt.path)
+			if len([]rune(got)) != tt.wantLen {
+				t.Errorf("storedSource(%d chars) is %d chars, want %d",
+					len([]rune(tt.path)), len([]rune(got)), tt.wantLen)
+			}
+			if (got == tt.path) != tt.same {
+				t.Errorf("storedSource unchanged = %v, want %v", got == tt.path, tt.same)
+			}
+		})
+	}
+
+	t.Run("truncation is rune-aware", func(t *testing.T) {
+		// Byte-slicing would split a multi-byte character and produce a key
+		// that never matches what BookStack returns.
+		path := strings.Repeat("é", MaxTagValueLen+10)
+		got := storedSource(path)
+		if len([]rune(got)) != MaxTagValueLen {
+			t.Errorf("got %d runes, want %d", len([]rune(got)), MaxTagValueLen)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("storedSource produced invalid UTF-8: %q", got)
+		}
+	})
+}
+
+// TestLongPathIsIdempotent is the regression for #39.
+//
+// A document whose path exceeds the tag-value limit used to be re-created and
+// simultaneously reported as orphaned on every run: the planner keyed its map
+// on the value BookStack stored (truncated) but looked up the document's full
+// path. With pruning (v0.3) that would have deleted a page whose file still
+// existed.
+func TestLongPathIsIdempotent(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+
+	long := "docs/" + strings.Repeat("x", 200) + "/alpha.md"
+	docs := []scan.Document{doc(long, "Alpha", "body", 1)}
+
+	first, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("first Plan() error = %v", err)
+	}
+	if _, err := NewApplier(f).Apply(context.Background(), first); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	second, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("second Plan() error = %v", err)
+	}
+	if !second.IsEmpty() {
+		t.Errorf("second plan is not empty: %v", kinds(second))
+	}
+	if len(second.Unmanaged) != 0 {
+		t.Errorf("page reported as orphaned though its file is present: %+v\n"+
+			"Pruning would delete a live file's page.", second.Unmanaged)
+	}
+}
+
+// TestIdentityCollisionIsRefused covers the case normalisation cannot fix: two
+// files whose paths agree within the truncation limit are genuinely
+// indistinguishable in BookStack, so a sync must stop rather than guess.
+func TestIdentityCollisionIsRefused(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+
+	// Both store the same truncated sp-source.
+	shared := "docs/" + strings.Repeat("y", MaxTagValueLen-len("docs/"))
+	f.withPage(book.ID, "Alpha", shared+"/alpha.md", "body", 1)
+	f.withPage(book.ID, "Bravo", shared+"/bravo.md", "body", 2)
+
+	_, err := NewPlanner(f, testConfig()).Plan(context.Background(),
+		[]scan.Document{doc(shared+"/alpha.md", "Alpha", "body", 1)})
+
+	if !errors.Is(err, ErrIdentityCollision) {
+		t.Fatalf("Plan() error = %v, want ErrIdentityCollision", err)
+	}
+	// The message must name the pages, or the user cannot act on it.
+	if !strings.Contains(err.Error(), "claimed by pages") {
+		t.Errorf("error does not identify the pages: %v", err)
 	}
 }

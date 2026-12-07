@@ -135,6 +135,33 @@ func managedTags(repo string) bookstack.Tags {
 	}
 }
 
+// MaxTagValueLen is where BookStack silently truncates a tag value.
+//
+// Observed against BookStack 26.09.3, not documented by BookStack and not a
+// shelfpress choice: 191 characters store exactly, 192 truncates to 191. The
+// limit counts characters rather than bytes, so 200 multi-byte characters also
+// truncate to 191. Recorded in docs/ARCHITECTURE.md and pinned by
+// test/integration/roundtrip_test.go.
+const MaxTagValueLen = 191
+
+// storedSource returns the sp-source value BookStack will hold for a path.
+//
+// Identity has to be compared in the form BookStack actually stores, not the
+// form shelfpress sent. Comparing the full path against a truncated stored
+// value makes a long-path page look both missing (so it is created again) and
+// orphaned (so pruning would delete it) on every run, while the file never
+// changed.
+//
+// Truncation is rune-aware: slicing bytes could split a multi-byte character
+// and produce a key that never matches what the API returns.
+func storedSource(sourcePath string) string {
+	runes := []rune(sourcePath)
+	if len(runes) <= MaxTagValueLen {
+		return sourcePath
+	}
+	return string(runes[:MaxTagValueLen])
+}
+
 // pageTags returns the tags for a page created from the given source file.
 func pageTags(repo, sourcePath string) bookstack.Tags {
 	return append(managedTags(repo), bookstack.Tag{Name: TagSource, Value: sourcePath})

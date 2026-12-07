@@ -2,7 +2,9 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/tobeck/shelfpress/internal/bookstack"
@@ -32,6 +34,9 @@ func (p *Planner) Plan(ctx context.Context, docs []scan.Document) (Plan, error) 
 	state, err := p.fetchState(ctx)
 	if err != nil {
 		return Plan{}, err
+	}
+	if len(state.collisions) > 0 {
+		return Plan{}, collisionError(state.collisions)
 	}
 
 	plan := Plan{
@@ -77,13 +82,35 @@ func (p *Planner) Plan(ctx context.Context, docs []scan.Document) (Plan, error) 
 	return plan, nil
 }
 
+// ErrIdentityCollision is returned when two managed pages claim the same
+// stored sp-source value, so shelfpress cannot tell which page belongs to
+// which file.
+//
+// This happens when two repo-relative paths agree in their first
+// MaxTagValueLen characters: BookStack truncates the tag value, and the two
+// become indistinguishable. Guessing would silently publish one file's content
+// over another's, so a sync stops and names both pages instead.
+var ErrIdentityCollision = errors.New("sp-source identity collision")
+
 // state is the BookStack content shelfpress already manages for this repo.
 type state struct {
 	shelf *bookstack.Shelf
 
 	// books and pages are keyed by book name and source path respectively.
+	// pages is keyed by the *stored* sp-source value — see storedSource.
 	books map[string]*bookstack.Book
 	pages map[string]bookstack.Page
+
+	// collisions records stored sp-source values claimed by more than one
+	// page. Identity cannot be resolved for these, so a sync refuses rather
+	// than guessing.
+	collisions []collision
+}
+
+// collision is one stored sp-source value held by several pages.
+type collision struct {
+	Source  string
+	PageIDs []int
 }
 
 // fetchState reads everything the diff needs.
@@ -153,6 +180,16 @@ func (p *Planner) fetchState(ctx context.Context) (state, error) {
 		}
 		detail.Tags = page.Tags
 
+		// Keyed on the value BookStack stored, which is what a document's
+		// path has to be normalised to before it can be matched. See
+		// storedSource.
+		if existing, clash := s.pages[source]; clash {
+			s.collisions = append(s.collisions, collision{
+				Source:  source,
+				PageIDs: []int{existing.ID, detail.ID},
+			})
+			continue
+		}
 		s.pages[source] = detail
 	}
 
@@ -164,7 +201,7 @@ func (p *Planner) pageOps(docs []scan.Document, s state, bookName string) []Op {
 	ops := make([]Op, 0, len(docs))
 
 	for _, doc := range docs {
-		existing, found := s.pages[doc.SourcePath]
+		existing, found := s.pages[storedSource(doc.SourcePath)]
 		input := &bookstack.PageInput{
 			Name:     doc.Title,
 			Markdown: doc.Body,
@@ -249,9 +286,13 @@ func orphans(docs []scan.Document, s state) []Orphan {
 		return nil
 	}
 
+	// Keyed on the stored form, matching s.pages: comparing full paths
+	// against truncated stored values reports every long-path page as
+	// orphaned, which pruning (v0.3) would act on by deleting a page whose
+	// file is still present.
 	present := make(map[string]struct{}, len(docs))
 	for _, doc := range docs {
-		present[doc.SourcePath] = struct{}{}
+		present[storedSource(doc.SourcePath)] = struct{}{}
 	}
 
 	var out []Orphan
@@ -296,4 +337,18 @@ func (p *Planner) shelfMembershipOp(s state, bookName string, book *bookstack.Bo
 		ID:       s.shelf.ID,
 		BookName: bookName,
 	}, true
+}
+
+// collisionError renders every colliding sp-source value, so the user can see
+// which pages are involved rather than being told only that something clashed.
+func collisionError(cs []collision) error {
+	sort.Slice(cs, func(i, j int) bool { return cs[i].Source < cs[j].Source })
+
+	var b strings.Builder
+	for _, c := range cs {
+		fmt.Fprintf(&b, "\n  %q is claimed by pages %v", c.Source, c.PageIDs)
+	}
+	return fmt.Errorf("%w: two files share one identity because BookStack truncates "+
+		"sp-source at %d characters.%s\n  Shorten the paths, or delete the duplicate pages in BookStack",
+		ErrIdentityCollision, MaxTagValueLen, b.String())
 }

@@ -236,19 +236,17 @@ func TestTagValueTruncatedAt191(t *testing.T) {
 	}
 }
 
-// TestLongPathsCollideOnIdentity documents a real defect, not a BookStack
-// quirk to work around here.
+// TestLongPathsShareATruncatedTagValue pins BookStack's truncation at the tag
+// level: two paths differing only after character 191 store the *same*
+// sp-source value.
 //
-// Two distinct files whose repo-relative paths agree in their first 191
-// characters store the *same* truncated sp-source. The planner keys its map
-// on that value, so one file silently loses its page while the other is
-// updated twice. Rule 5's zero-write guarantee is unaffected, but identity is
-// wrong.
-//
-// This test asserts the collision exists so the finding cannot be lost. When
-// the defect is fixed, this test should be inverted rather than deleted — the
-// behaviour it pins is BookStack's, and that will not have changed.
-func TestLongPathsCollideOnIdentity(t *testing.T) {
+// This is BookStack's behaviour, not a shelfpress bug, and it has not changed.
+// What changed is shelfpress's response to it (#39): the planner now compares
+// identity in the stored form, so a long path is matched rather than being
+// re-created and simultaneously reported as orphaned. When two paths genuinely
+// collide here, a sync refuses with ErrIdentityCollision instead of guessing —
+// covered by TestIdentityCollisionIsRefused in internal/sync.
+func TestLongPathsShareATruncatedTagValue(t *testing.T) {
 	client := newClient(t)
 	bookID := scratchBook(t, client)
 
@@ -277,7 +275,8 @@ func TestLongPathsCollideOnIdentity(t *testing.T) {
 
 	if storedValues[0] != storedValues[1] {
 		t.Fatalf("paths differing after character %d stored distinctly;\n"+
-			"BookStack no longer truncates at %d, so the identity-collision finding needs re-verifying:\n  %q\n  %q",
+			"BookStack no longer truncates at %d, so the identity handling in internal/sync "+
+			"rests on a finding that needs re-verifying:\n  %q\n  %q",
 			maxFieldLen, maxFieldLen, storedValues[0], storedValues[1])
 	}
 }
@@ -452,4 +451,41 @@ func TestLongTitleBreaksIdempotency(t *testing.T) {
 
 	t.Logf("confirmed defect: a %d-character title replans as %s",
 		len([]rune(longTitle)), describeOps(second))
+}
+
+// TestLongPathSyncIsIdempotent is the live regression for #39.
+//
+// A document whose repo-relative path exceeds BookStack's 191-character tag
+// limit used to be re-created on every run *and* reported as orphaned at the
+// same time: the planner keyed state on the truncated value BookStack stored
+// but looked the document up by its full path. With pruning (v0.3) that would
+// have deleted a page whose source file was still present.
+func TestLongPathSyncIsIdempotent(t *testing.T) {
+	client := newClient(t)
+
+	// A path past the limit, in a directory tree the scanner will walk.
+	deep := "docs/" + strings.Repeat("nested-directory/", 12) + "0001-decision.md"
+	if len(deep) <= maxFieldLen {
+		t.Fatalf("fixture path must exceed %d characters, got %d", maxFieldLen, len(deep))
+	}
+
+	root := fixture(t, map[string]string{
+		deep: "# Deep Decision\n\nWe will keep the path long.\n",
+	})
+
+	cfg := testConfig(t, root)
+	cleanupShelf(t, client, cfg)
+
+	if first := syncDocs(t, client, cfg); first.IsEmpty() {
+		t.Fatal("first sync planned nothing, want a page created")
+	}
+
+	second := planDocs(t, client, cfg)
+	if !second.IsEmpty() {
+		t.Errorf("second sync is not idempotent: %s", describeOps(second))
+	}
+	if len(second.Unmanaged) != 0 {
+		t.Errorf("page reported as orphaned though its file is present: %+v\n"+
+			"Pruning would delete the page for a file that still exists.", second.Unmanaged)
+	}
 }

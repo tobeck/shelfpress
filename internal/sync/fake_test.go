@@ -61,18 +61,22 @@ func (f *fakeClient) withBook(name string) bookstack.Book {
 }
 
 // withPage adds an existing managed page for the given source path.
+// withPage seeds a page as BookStack would hold it, so values are stored the
+// way the API stores them rather than the way the caller wrote them. Seeding
+// verbatim would make a long sp-source look distinct when the real API has
+// truncated it, hiding exactly the collision this models.
 func (f *fakeClient) withPage(bookID int, title, source, markdown string, priority int) bookstack.Page {
 	p := bookstack.Page{
 		ID:       f.id(),
 		BookID:   bookID,
-		Name:     title,
-		Markdown: markdown,
+		Name:     storedTitle(title),
+		Markdown: storedMarkdown(markdown),
 		Priority: priority,
-		Tags: bookstack.Tags{
+		Tags: storedTags(bookstack.Tags{
 			{Name: TagManagedBy, Value: ManagedByValue},
 			{Name: TagRepo, Value: testRepo},
 			{Name: TagSource, Value: source},
-		},
+		}),
 	}
 	f.pages = append(f.pages, p)
 	return p
