@@ -71,6 +71,20 @@ func addSharedFlags(f *pflag.FlagSet) {
 	f.String("repo", "", "project identifier for content tags (default: the git remote) [SHELFPRESS_REPO]")
 	f.String("shelf", "", "BookStack shelf name (default: the repo name)")
 	f.String("format", "", "output format: human")
+
+	// Pruning deletes BookStack pages whose source file has gone. It is on by
+	// default because a publish target that keeps content the repo deleted
+	// drifts out of date silently — and BookStack's delete is soft, so pruned
+	// content is recoverable from its recycle bin.
+	//
+	// Both forms are registered explicitly: pflag does not generate --no-x
+	// for a bool flag, and the opt-out for a destructive default has to be
+	// spellable the obvious way. --no-prune wins when both are given, since
+	// the safe reading of a contradictory instruction is the one that deletes
+	// nothing.
+	f.Bool("prune", config.DefaultPrune,
+		"delete BookStack pages whose source file is gone (recoverable from BookStack's recycle bin)")
+	f.Bool("no-prune", false, "keep BookStack pages whose source file is gone; overrides --prune")
 }
 
 func newVersionCommand() *cobra.Command {
