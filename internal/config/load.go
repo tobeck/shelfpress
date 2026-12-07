@@ -148,6 +148,15 @@ func bindSetFlags(v *viper.Viper, flags *pflag.FlagSet) error {
 		if err != nil {
 			return
 		}
+
+		// --no-prune is the opt-out for a destructive default, so it is an
+		// inversion rather than a key of its own. Applied after the loop so
+		// that it wins over --prune when both are given: the safe reading of
+		// a contradictory instruction is the one that deletes nothing.
+		if f.Name == "no-prune" {
+			return
+		}
+
 		key, ok := flagToKey[f.Name]
 		if !ok {
 			return
@@ -156,7 +165,14 @@ func bindSetFlags(v *viper.Viper, flags *pflag.FlagSet) error {
 			err = fmt.Errorf("binding flag --%s: %w", f.Name, bindErr)
 		}
 	})
-	return err
+	if err != nil {
+		return err
+	}
+
+	if noPrune, lookupErr := flags.GetBool("no-prune"); lookupErr == nil && noPrune {
+		v.Set("prune", false)
+	}
+	return nil
 }
 
 // applyFallbacks fills values that are derived rather than configured.

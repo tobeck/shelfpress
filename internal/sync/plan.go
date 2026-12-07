@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tobeck/shelfpress/internal/bookstack"
@@ -79,6 +80,13 @@ func (p *Planner) Plan(ctx context.Context, docs []scan.Document) (Plan, error) 
 	plan.Ops = append(plan.Ops, p.pageOps(docs, state, p.cfg.Shelf)...)
 	plan.Unmanaged = orphans(docs, state)
 
+	// Pruning is the only irreversible thing shelfpress does, so it is opt-out
+	// rather than implicit: with Prune false the orphans are still reported,
+	// they simply produce no operations.
+	if p.cfg.Prune {
+		plan.Ops = append(plan.Ops, p.pruneOps(plan.Unmanaged, state, bookNames)...)
+	}
+
 	for _, bookName := range bookNames {
 		if op, ok := p.shelfMembershipOp(state, bookName, state.books[bookName]); ok {
 			plan.Ops = append(plan.Ops, op)
@@ -111,6 +119,16 @@ type state struct {
 	// page. Identity cannot be resolved for these, so a sync refuses rather
 	// than guessing.
 	collisions []collision
+
+	// booksByID and bookPageTotals exist for pruning, which has to know
+	// whether removing a page leaves its book empty.
+	//
+	// booksByID holds the books on this repo's shelf — the only ones a prune
+	// may ever remove. bookPageTotals counts *every* page in each of those
+	// books, managed or not, because a book is only safe to delete when
+	// nothing shelfpress is keeping remains in it.
+	booksByID      map[int]bookstack.Book
+	bookPageTotals map[int]int
 }
 
 // collision is one stored sp-source value held by several pages.
@@ -122,8 +140,10 @@ type collision struct {
 // fetchState reads everything the diff needs.
 func (p *Planner) fetchState(ctx context.Context) (state, error) {
 	s := state{
-		books: map[string]*bookstack.Book{},
-		pages: map[string]bookstack.Page{},
+		books:          map[string]*bookstack.Book{},
+		pages:          map[string]bookstack.Page{},
+		booksByID:      map[int]bookstack.Book{},
+		bookPageTotals: map[int]int{},
 	}
 
 	shelves, err := p.client.ListShelves(ctx, nil)
@@ -157,6 +177,28 @@ func (p *Planner) fetchState(ctx context.Context) (state, error) {
 		// against the shelf's own book list below.
 		if _, taken := s.books[book.Name]; !taken {
 			s.books[book.Name] = &books[i]
+		}
+	}
+
+	// Books on the target shelf are the only ones a prune may ever remove.
+	// A book's tags are not available from any list response, so shelfpress
+	// cannot prove from here that it created a given book; being on this
+	// repo's shelf, and holding nothing but this repo's pages, is the
+	// strongest claim available. pruneOps requires both.
+	if s.shelf != nil {
+		for _, book := range s.shelf.Books {
+			s.booksByID[book.ID] = book
+
+			// Every page in the book, not just the managed ones. List
+			// responses omit tags and bodies, which is fine here: only the
+			// count matters.
+			pages, err := p.client.ListPages(ctx, bookstack.Filter{
+				"filter[book_id]": strconv.Itoa(book.ID),
+			})
+			if err != nil {
+				return state{}, fmt.Errorf("listing pages in book %d (%s): %w", book.ID, book.Name, err)
+			}
+			s.bookPageTotals[book.ID] = len(pages)
 		}
 	}
 
@@ -310,7 +352,12 @@ func orphans(docs []scan.Document, s state) []Orphan {
 		if _, ok := present[source]; ok {
 			continue
 		}
-		out = append(out, Orphan{PageID: page.ID, Title: page.Name, SourcePath: source})
+		out = append(out, Orphan{
+			PageID:     page.ID,
+			Title:      page.Name,
+			SourcePath: source,
+			BookID:     page.BookID,
+		})
 	}
 
 	// Map iteration is random; sort so reports and tests are stable.
@@ -394,4 +441,82 @@ func bookNamesFor(docs []scan.Document, fallback string) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// pruneOps turns orphaned pages into deletions, and removes any book they
+// leave empty.
+//
+// Everything here comes from state.pages, which fetchState populated only with
+// content that passed the isManaged gate for this repo. That is what keeps
+// CLAUDE.md rule 3 intact: untagged content, and content belonging to another
+// repo, never reaches this function. Nothing in here re-derives what to delete
+// from a title, a name, or a book's contents.
+func (p *Planner) pruneOps(orphaned []Orphan, s state, keep []string) []Op {
+	if len(orphaned) == 0 {
+		return nil
+	}
+
+	ops := make([]Op, 0, len(orphaned)+1)
+
+	// Pages first: a book cannot be removed while it still holds content.
+	deletedFromBook := make(map[int]int, len(orphaned))
+	for _, o := range orphaned {
+		ops = append(ops, Op{
+			Kind:   OpDeletePage,
+			Target: fmt.Sprintf("%q", o.Title),
+			Detail: "was " + o.SourcePath,
+			ID:     o.PageID,
+		})
+		deletedFromBook[o.BookID]++
+	}
+
+	// A book goes only when every page shelfpress knows about in it is being
+	// deleted, and the layout no longer calls for the book at all.
+	keeping := make(map[string]struct{}, len(keep))
+	for _, name := range keep {
+		keeping[name] = struct{}{}
+	}
+
+	for _, book := range s.booksByID {
+		if _, wanted := keeping[book.Name]; wanted {
+			continue
+		}
+
+		// Emptiness is decided from the book's *actual* contents, not from
+		// the managed pages shelfpress happens to know about. A book holding
+		// one managed orphan plus one hand-written page has a managed count
+		// of 1 and a real count of 2: deleting it because the managed count
+		// matched would destroy content shelfpress does not own, which is
+		// precisely what rule 3 forbids. A unit test caught exactly that.
+		total, known := s.bookPageTotals[book.ID]
+		if !known || total != deletedFromBook[book.ID] {
+			// Something shelfpress is not deleting remains, or its contents
+			// could not be read. Leave the book: an empty book is untidy,
+			// deleting someone else's content is not.
+			continue
+		}
+		ops = append(ops, Op{
+			Kind:   OpDeleteBook,
+			Target: fmt.Sprintf("%q", book.Name),
+			Detail: "no pages left",
+			ID:     book.ID,
+		})
+	}
+
+	sortDeleteBooks(ops)
+	return ops
+}
+
+// sortDeleteBooks orders book deletions by target so plans are stable; map
+// iteration over books would otherwise reshuffle them between runs.
+func sortDeleteBooks(ops []Op) {
+	sort.SliceStable(ops, func(i, j int) bool {
+		if ops[i].Kind != ops[j].Kind {
+			return ops[i].Kind == OpDeletePage
+		}
+		if ops[i].Kind == OpDeleteBook {
+			return ops[i].Target < ops[j].Target
+		}
+		return false
+	})
 }

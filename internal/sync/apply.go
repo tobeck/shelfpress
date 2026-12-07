@@ -97,6 +97,10 @@ func (a *Applier) applyOp(ctx context.Context, op Op, result *Result, books map[
 		return a.updatePage(ctx, op, books)
 	case OpUpdateShelfBooks:
 		return a.updateShelfBooks(ctx, op, result, books)
+	case OpDeletePage:
+		return a.deletePage(ctx, op)
+	case OpDeleteBook:
+		return a.deleteBook(ctx, op)
 	default:
 		return fmt.Errorf("unknown operation kind %q", op.Kind)
 	}
@@ -245,4 +249,27 @@ func (a *Applier) resolveBook(ctx context.Context, name string, books map[string
 		}
 	}
 	return 0, fmt.Errorf("book %q does not exist and was not created by this plan", name)
+}
+
+// deletePage removes a page the planner marked as orphaned.
+//
+// The ID comes from the planner's managed-page state, so this never resolves
+// a target by name or title: a delete must only ever hit the object the
+// planner already confirmed shelfpress owns.
+//
+// BookStack's delete is soft — the page lands in the recycle bin — which is
+// what makes pruning recoverable, and why it can be on by default.
+func (a *Applier) deletePage(ctx context.Context, op Op) error {
+	if op.ID == 0 {
+		return fmt.Errorf("delete-page carries no page ID")
+	}
+	return a.client.DeletePage(ctx, op.ID)
+}
+
+// deleteBook removes a book the prune left with no pages.
+func (a *Applier) deleteBook(ctx context.Context, op Op) error {
+	if op.ID == 0 {
+		return fmt.Errorf("delete-book carries no book ID")
+	}
+	return a.client.DeleteBook(ctx, op.ID)
 }

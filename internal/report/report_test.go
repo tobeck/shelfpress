@@ -115,17 +115,58 @@ func TestPlanDryRunSaysNothingWasWritten(t *testing.T) {
 }
 
 func TestPlanReportsOrphans(t *testing.T) {
-	p := mixedPlan()
-	p.Unmanaged = []sync.Orphan{
-		{PageID: 7, Title: "Use Redis", SourcePath: "docs/decisions/0003-use-redis.md"},
+	// A user needs to tell three situations apart: a deletion that happened,
+	// one about to happen, and one being declined. Reporting all three the
+	// same way tells them nothing.
+	tests := []struct {
+		name     string
+		opts     PlanOptions
+		want     string
+		unwanted string
+	}{
+		{
+			name: "pruning disabled says so",
+			opts: PlanOptions{Prune: false},
+			want: "pruning is disabled",
+		},
+		{
+			name:     "dry run with pruning says would be deleted",
+			opts:     PlanOptions{Prune: true, DryRun: true},
+			want:     "Would be deleted",
+			unwanted: "pruning is disabled",
+		},
+		{
+			name:     "real run with pruning says deleted",
+			opts:     PlanOptions{Prune: true},
+			want:     "Deleted.",
+			unwanted: "Would be deleted",
+		},
 	}
 
-	out := renderPlan(t, p, PlanOptions{})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := mixedPlan()
+			p.Unmanaged = []sync.Orphan{
+				{PageID: 7, Title: "Use Redis", SourcePath: "docs/decisions/0003-use-redis.md"},
+			}
 
-	for _, want := range []string{"Use Redis", "docs/decisions/0003-use-redis.md", "Left in place", "v0.3"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q:\n%s", want, out)
-		}
+			out := renderPlan(t, p, tt.opts)
+
+			for _, want := range []string{"Use Redis", "docs/decisions/0003-use-redis.md", tt.want} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			if tt.unwanted != "" && strings.Contains(out, tt.unwanted) {
+				t.Errorf("output should not contain %q:\n%s", tt.unwanted, out)
+			}
+
+			// Whatever the mode, the recycle bin is worth saying: a user
+			// reading "deleted" otherwise assumes it is unrecoverable.
+			if tt.opts.Prune && !strings.Contains(out, "recycle bin") {
+				t.Errorf("output does not mention the recycle bin:\n%s", out)
+			}
+		})
 	}
 }
 
@@ -195,13 +236,17 @@ func TestSummaryCountsInFixedOrder(t *testing.T) {
 func TestSummaryIncludesUnknownKinds(t *testing.T) {
 	p := sync.Plan{
 		ShelfName: "ADRs",
-		Ops:       []sync.Op{{Kind: sync.OpKind("delete-page"), Target: "page x"}},
+		// A kind the renderer has deliberately not been taught about. Using a
+		// real-but-unmapped kind here would make this test pass for the wrong
+		// reason the moment that kind gained a label — which is what happened
+		// when "delete-page" was implemented.
+		Ops: []sync.Op{{Kind: sync.OpKind("rename-chapter"), Target: "chapter x"}},
 	}
 
 	out := renderPlan(t, p, PlanOptions{})
 	// A kind added later must not vanish from the summary just because the
 	// renderer has not been taught about it.
-	if !strings.Contains(out, "delete-page") {
+	if !strings.Contains(out, "rename-chapter") {
 		t.Errorf("unknown kind was dropped from the output:\n%s", out)
 	}
 }

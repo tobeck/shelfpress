@@ -113,7 +113,7 @@ func runPipeline(cmd *cobra.Command, opts pipelineOptions) error {
 	}
 
 	if !opts.apply {
-		if err := report.Plan(out, plan, report.PlanOptions{DryRun: true}); err != nil {
+		if err := report.Plan(out, plan, report.PlanOptions{DryRun: true, Prune: cfg.Prune}); err != nil {
 			return err
 		}
 		if opts.detailedExit && !plan.IsEmpty() {
@@ -122,7 +122,7 @@ func runPipeline(cmd *cobra.Command, opts pipelineOptions) error {
 		return nil
 	}
 
-	if err := report.Plan(out, plan, report.PlanOptions{}); err != nil {
+	if err := report.Plan(out, plan, report.PlanOptions{Prune: cfg.Prune}); err != nil {
 		return err
 	}
 	if plan.IsEmpty() {
