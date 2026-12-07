@@ -406,12 +406,16 @@ func TestSyncReportsApplyFailure(t *testing.T) {
 	}
 }
 
-func TestSubdirectoryWarningGoesToStderr(t *testing.T) {
+func TestSubdirectoriesArePublishedNotSkipped(t *testing.T) {
 	withStub(t, newStub())
 
 	root := docsRoot(t, map[string]string{"0001-x.md": "# X\n"})
 	if err := os.MkdirAll(filepath.Join(root, "backend"), 0o750); err != nil {
 		t.Fatalf("creating subdirectory: %v", err)
+	}
+	sub := filepath.Join(root, "backend", "0001-sub.md")
+	if err := os.WriteFile(sub, []byte("# Sub Decision\n"), 0o600); err != nil {
+		t.Fatalf("writing subdirectory file: %v", err)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -424,13 +428,21 @@ func TestSubdirectoryWarningGoesToStderr(t *testing.T) {
 		t.Fatalf("plan error = %v", err)
 	}
 
+	// The subdirectory is mapped to a book now, not skipped with a warning.
+	if strings.Contains(stderr.String(), "skipping subdirectory") {
+		t.Errorf("subdirectory was skipped:\n%s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Sub Decision") {
+		t.Errorf("plan does not mention the page from the subdirectory:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Backend") {
+		t.Errorf("plan does not mention the book from the subdirectory:\n%s", stdout.String())
+	}
+
 	// Warnings must not pollute stdout, which a CI job may redirect into a
-	// summary file.
+	// summary file. Asserted by the absence of any warning text there.
 	if strings.Contains(stdout.String(), "warning") {
 		t.Errorf("warning leaked into stdout:\n%s", stdout.String())
-	}
-	if !strings.Contains(stderr.String(), "backend") {
-		t.Errorf("stderr does not name the skipped directory:\n%s", stderr.String())
 	}
 }
 

@@ -141,3 +141,21 @@ func headingText(n ast.Node, source []byte) string {
 	// render time; titles are plain text in BookStack, so decode them here.
 	return html.UnescapeString(b.String())
 }
+
+// TitleFromDirName derives a book name from a directory name: separators
+// become spaces and each word is capitalised.
+//
+// Exported for internal/scan, which names a book after the subdirectory it
+// came from (docs/ARCHITECTURE.md "Naming"). It deliberately does *not* strip
+// a NNNN- prefix: a numbered directory is a grouping the author chose to
+// number, and "0001 Backend" is the honest rendering of it, where for a file
+// the prefix carries ordering that becomes the page priority instead.
+func TitleFromDirName(name string) string {
+	fields := strings.FieldsFunc(name, func(r rune) bool {
+		return r == '-' || r == '_' || unicode.IsSpace(r)
+	})
+	for i, f := range fields {
+		fields[i] = capitalise(f)
+	}
+	return strings.Join(fields, " ")
+}

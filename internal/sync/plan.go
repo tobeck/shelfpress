@@ -44,9 +44,12 @@ func (p *Planner) Plan(ctx context.Context, docs []scan.Document) (Plan, error) 
 		ShelfExists: state.shelf != nil,
 	}
 
-	// v0.1 maps the whole flat directory to a single book named for the
-	// shelf. Directory-derived books arrive in v0.3.
-	bookName := p.cfg.Shelf
+	// Books come from the layout: a subdirectory's name, or a loose file's
+	// own title. A document with no book name predates the mapping rules, so
+	// it falls back to the shelf name — which is also what an entirely flat
+	// root produces, keeping v0.1 behaviour for the layout every existing
+	// user has.
+	bookNames := bookNamesFor(docs, p.cfg.Shelf)
 
 	if state.shelf == nil {
 		plan.Ops = append(plan.Ops, Op{
@@ -60,23 +63,26 @@ func (p *Planner) Plan(ctx context.Context, docs []scan.Document) (Plan, error) 
 		})
 	}
 
-	book := state.books[bookName]
-	if book == nil {
-		plan.Ops = append(plan.Ops, Op{
-			Kind:   OpCreateBook,
-			Target: fmt.Sprintf("%q", bookName),
-			Book: &bookstack.BookInput{
-				Name: bookName,
-				Tags: managedTags(p.cfg.Repo),
-			},
-		})
+	for _, bookName := range bookNames {
+		if state.books[bookName] == nil {
+			plan.Ops = append(plan.Ops, Op{
+				Kind:   OpCreateBook,
+				Target: fmt.Sprintf("%q", bookName),
+				Book: &bookstack.BookInput{
+					Name: bookName,
+					Tags: managedTags(p.cfg.Repo),
+				},
+			})
+		}
 	}
 
-	plan.Ops = append(plan.Ops, p.pageOps(docs, state, bookName)...)
+	plan.Ops = append(plan.Ops, p.pageOps(docs, state, p.cfg.Shelf)...)
 	plan.Unmanaged = orphans(docs, state)
 
-	if op, ok := p.shelfMembershipOp(state, bookName, book); ok {
-		plan.Ops = append(plan.Ops, op)
+	for _, bookName := range bookNames {
+		if op, ok := p.shelfMembershipOp(state, bookName, state.books[bookName]); ok {
+			plan.Ops = append(plan.Ops, op)
+		}
 	}
 
 	return plan, nil
@@ -197,10 +203,11 @@ func (p *Planner) fetchState(ctx context.Context) (state, error) {
 }
 
 // pageOps produces the create and update operations for the scanned documents.
-func (p *Planner) pageOps(docs []scan.Document, s state, bookName string) []Op {
+func (p *Planner) pageOps(docs []scan.Document, s state, fallbackBook string) []Op {
 	ops := make([]Op, 0, len(docs))
 
 	for _, doc := range docs {
+		bookName := bookNameOf(doc, fallbackBook)
 		existing, found := s.pages[storedSource(doc.SourcePath)]
 		input := &bookstack.PageInput{
 			Name:     doc.Title,
@@ -354,4 +361,37 @@ func collisionError(cs []collision) error {
 	return fmt.Errorf("%w: two files share one identity because BookStack truncates "+
 		"sp-source at %d characters.%s\n  Shorten the paths, or delete the duplicate pages in BookStack",
 		ErrIdentityCollision, MaxTagValueLen, b.String())
+}
+
+// bookNameOf returns the book a document belongs to, falling back to the
+// shelf name when the layout gave it none.
+//
+// Normalised with storedTitle for the same reason page titles are: BookStack
+// trims and truncates a book name, so a name longer than MaxFieldLen would be
+// planned in one form and stored in another. The applier resolves books by
+// name, so the mismatch means a create-page that cannot find the book it was
+// just told to use — which is exactly what a loose file with a 219-character
+// title produced, since its book is named from its title.
+func bookNameOf(doc scan.Document, fallback string) string {
+	if doc.BookName != "" {
+		return storedTitle(doc.BookName)
+	}
+	return storedTitle(fallback)
+}
+
+// bookNamesFor lists the books a set of documents needs, in a stable order so
+// plans do not reshuffle between runs.
+func bookNamesFor(docs []scan.Document, fallback string) []string {
+	seen := make(map[string]struct{}, len(docs))
+	var names []string
+	for _, doc := range docs {
+		name := bookNameOf(doc, fallback)
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
