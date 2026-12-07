@@ -243,7 +243,10 @@ func (p *Planner) pageOps(docs []scan.Document, s state, bookName string) []Op {
 func pageDiffers(existing bookstack.Page, doc scan.Document) (string, bool) {
 	var reasons []string
 
-	if existing.Name != doc.Title {
+	// Compared in the form BookStack stores: it trims and truncates a title,
+	// so a document whose title exceeds MaxFieldLen would otherwise report
+	// "title changed" on every run (#38).
+	if existing.Name != storedTitle(doc.Title) {
 		reasons = append(reasons, "title changed")
 	}
 	if normaliseBody(existing.Markdown) != normaliseBody(doc.Body) {

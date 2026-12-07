@@ -180,8 +180,9 @@ func (f *fakeClient) ListPages(_ context.Context, _ bookstack.Filter) ([]booksta
 // test/integration/roundtrip_test.go against BookStack 26.09.3.
 //
 // maxFieldLen is where titles, tag names and tag values are silently
-// truncated.
-const maxFieldLen = 191
+// truncated. Aliased to the production constant so the double cannot drift
+// from what the planner believes.
+const maxFieldLen = MaxFieldLen
 
 // storedMarkdown is what BookStack returns for a body it was sent: trimmed of
 // whitespace at both ends, byte-identical in between. Trimming only the
@@ -189,12 +190,6 @@ const maxFieldLen = 191
 // every run (#28).
 func storedMarkdown(markdown string) string {
 	return strings.TrimSpace(markdown)
-}
-
-// storedTitle is what BookStack returns for a page name: trimmed, then
-// truncated.
-func storedTitle(name string) string {
-	return truncate(strings.TrimSpace(name), maxFieldLen)
 }
 
 // storedTags is what BookStack returns for tags it was sent: names and values
@@ -207,18 +202,11 @@ func storedTags(tags bookstack.Tags) bookstack.Tags {
 	out := make(bookstack.Tags, 0, len(tags))
 	for _, tag := range tags {
 		out = append(out, bookstack.Tag{
-			Name:  truncate(tag.Name, maxFieldLen),
-			Value: truncate(tag.Value, maxFieldLen),
+			Name:  truncateRunes(tag.Name, maxFieldLen),
+			Value: truncateRunes(tag.Value, maxFieldLen),
 		})
 	}
 	return out
-}
-
-func truncate(s string, limit int) string {
-	if len([]rune(s)) <= limit {
-		return s
-	}
-	return string([]rune(s)[:limit])
 }
 
 func (f *fakeClient) GetPage(_ context.Context, id int) (bookstack.Page, error) {
