@@ -135,14 +135,21 @@ func managedTags(repo string) bookstack.Tags {
 	}
 }
 
-// MaxTagValueLen is where BookStack silently truncates a tag value.
+// MaxFieldLen is where BookStack silently truncates a page title, a tag name
+// and a tag value.
 //
 // Observed against BookStack 26.09.3, not documented by BookStack and not a
 // shelfpress choice: 191 characters store exactly, 192 truncates to 191. The
 // limit counts characters rather than bytes, so 200 multi-byte characters also
 // truncate to 191. Recorded in docs/ARCHITECTURE.md and pinned by
 // test/integration/roundtrip_test.go.
-const MaxTagValueLen = 191
+const MaxFieldLen = 191
+
+// MaxTagValueLen is the limit as it applies to a tag value.
+//
+// Deprecated: use MaxFieldLen. Kept as an alias because the limit turned out
+// to be one shared limit rather than a tag-specific one.
+const MaxTagValueLen = MaxFieldLen
 
 // storedSource returns the sp-source value BookStack will hold for a path.
 //
@@ -155,11 +162,34 @@ const MaxTagValueLen = 191
 // Truncation is rune-aware: slicing bytes could split a multi-byte character
 // and produce a key that never matches what the API returns.
 func storedSource(sourcePath string) string {
-	runes := []rune(sourcePath)
-	if len(runes) <= MaxTagValueLen {
-		return sourcePath
+	return truncateRunes(sourcePath, MaxFieldLen)
+}
+
+// truncateRunes cuts s to at most limit characters.
+//
+// Rune-aware deliberately: slicing bytes could split a multi-byte character
+// and produce a value that never matches what the API returns.
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
 	}
-	return string(runes[:MaxTagValueLen])
+	return string(runes[:limit])
+}
+
+// storedTitle returns the page name BookStack will hold for a title.
+//
+// BookStack trims whitespace from both ends and then truncates, so a title has
+// to be compared in that form. Comparing the full title against the stored one
+// makes a long-titled page report "title changed" on every run even though the
+// file never changed — a rule 5 violation, and the same shape as the sp-source
+// defect above.
+//
+// The trim is belt-and-braces: internal/document already trims a resolved
+// title, but relying on that leaves this comparison correct only by a
+// coincidence in another package.
+func storedTitle(title string) string {
+	return truncateRunes(strings.TrimSpace(title), MaxFieldLen)
 }
 
 // pageTags returns the tags for a page created from the given source file.

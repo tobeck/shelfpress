@@ -139,7 +139,7 @@ that also holds hand-authored content: **anything untagged is never touched.**
 The map is keyed by the `sp-source` value **as BookStack stores it**, which is
 truncated at 191 characters; a document's path is normalised the same way before
 lookup. The tag itself always carries the full path. See
-[Identity is compared in the stored form](#identity-is-compared-in-the-stored-form).
+[Comparison happens in the form BookStack stores](#comparison-happens-in-the-form-bookstack-stores).
 
 ## Mapping repo layout to BookStack
 
@@ -305,61 +305,86 @@ read pages back in order. (The client has no `GetBook`; the contents-ordering
 half of this finding is documented rather than pinned by a test, because adding
 a client method to make a finding nicer is out of scope here.)
 
-#### Two defects these findings expose
+#### Two defects these findings exposed, both now fixed
 
-Both are recorded as failing-by-design assertions rather than silently fixed,
-because each fix is a design decision rather than a typo.
+The 191-character limit caused the same class of bug twice: comparing a value
+against the form BookStack *stores* is not the same as comparing it against the
+form shelfpress *sent*. Both were found by the v0.2 round-trip probes, and both
+are the shape of #22.
 
-**1. Titles over 191 characters break idempotency.** BookStack truncates the
-stored title, the planner compares the document's full title against it, they
-never match, and `update-page — title changed` is emitted on **every run** —
-a violation of rule 5, and the same shape as #22: a comparison against a value
-the API quietly rewrote. The window is 192–255 characters; over 255 fails
-loudly with a 422 instead. Proven live by `TestLongTitleBreaksIdempotency`.
+**1. Titles over 191 characters broke idempotency** (#38). BookStack truncates
+the stored title, the planner compared the document's full title against it,
+they never matched, and `update-page — title changed` was emitted on **every
+run** — a rule 5 violation. The window is 192–255 characters; over 255 fails
+loudly with a 422 instead.
 
-**2. Paths over 191 characters broke identity. Fixed — see below.** `sp-source`
-is truncated at the same limit, which had two consequences: a single long-path
-page was re-created *and* reported as orphaned on every run, and two paths
-agreeing within the limit collided onto one identity.
+**2. Paths over 191 characters broke identity** (#39). `sp-source` is truncated
+at the same limit, which had two consequences: a single long-path page was
+re-created *and* reported as orphaned on every run, and two paths agreeing
+within the limit collided onto one identity.
 
-Defect 1 is not fixed in this milestone: the repair changes how titles are
-compared and interacts with the publish-time warnings owned by v0.5. Tracked
-separately.
+The fix is the same idea in both cases, described below. BookStack's truncation
+has not changed and is still pinned by `TestTitleRoundTrip` and
+`TestTagValueTruncatedAt191`; what changed is that shelfpress now compares in
+the stored form.
 
-### Identity is compared in the stored form
+### Comparison happens in the form BookStack stores
 
-The fix for defect 2 above. BookStack truncates `sp-source` at 191 characters,
-so identity has to be compared in the form BookStack *stores*, not the form
-shelfpress sent. `storedSource()` applies the same truncation to a document's
-path before any lookup, and the planner keys its page map on that value.
+`MaxFieldLen` (191) is one shared limit across page titles, tag names and tag
+values — not three separate ones. Two helpers normalise a value into the form
+the API will hold before anything is compared against it:
 
-Three call sites matter, and the third is the dangerous one:
+- `storedTitle()` trims whitespace from both ends and truncates, mirroring what
+  BookStack does to a page name. The trim is belt-and-braces: `internal/document`
+  already trims a resolved title, but relying on that would leave this
+  comparison correct only by a coincidence in another package.
+- `storedSource()` truncates a repo-relative path to the value `sp-source` will
+  hold.
+
+Both truncate by rune rather than byte: slicing bytes could split a multi-byte
+character and produce a value that never matches what the API returns.
+
+**What is written is still the full value.** `pageTags()` sends the complete
+path and the applier sends the complete title; BookStack does the truncating.
+Nothing changed in what users' instances hold, so neither fix needed a
+migration.
+
+A consequence worth stating: a change visible only *beyond* character 191 is
+invisible to BookStack, so shelfpress correctly plans no update for it. Two
+titles or two paths agreeing in their first 191 characters are the same value as
+far as the API is concerned.
+
+For identity specifically, three call sites matter, and the second is the
+dangerous one:
 
 - the page lookup, so a long-path page is matched instead of created again;
 - the orphan check, so a long-path page is not reported as a deleted file.
-  Before the fix, a *single* long-path document produced a create **and** an
+  Before the fix a *single* long-path document produced a create **and** an
   orphan on every run — and once pruning lands in v0.3, acting on that orphan
   would delete the page for a file that still exists;
-- `pageTags()` still writes the **full** path. BookStack does the truncating,
-  so nothing changes in what users' instances hold and no migration is needed.
+- the tag writer, which is deliberately left alone.
 
-Truncation is rune-aware: slicing bytes could split a multi-byte character and
-produce a key that never matches what the API returns.
-
-**A genuine collision is refused, not guessed.** Two paths agreeing within the
-first 191 characters are indistinguishable in BookStack, and no comparison can
-recover which page belongs to which file. A sync stops with
+**A genuine identity collision is refused, not guessed.** Two paths agreeing
+within the first 191 characters are indistinguishable in BookStack, and no
+comparison can recover which page belongs to which file. A sync stops with
 `ErrIdentityCollision`, naming the colliding value and both page IDs, rather
-than silently publishing one file's content over another's. Hashing the path
-was rejected: it would make `sp-source` unreadable for every page in order to
+than silently publishing one file's content over another's. Hashing the path was
+rejected: it would make `sp-source` unreadable for every page in order to
 disambiguate a case that needs two paths over 191 characters sharing a prefix,
 and it would be a migration for every existing page.
 
-**The unit fakes now mirror all of this.** `internal/sync/fake_test.go` trims
-bodies and titles and truncates at 191 on store, because a double kinder than
-the real API is worse than no double — that is the whole lesson of #22. Making
-the fake honest immediately surfaced defect 1 above, plus one unit test that had
-encoded the kinder behaviour.
+Titles need no equivalent refusal. Two documents with titles agreeing in their
+first 191 characters are not an identity problem — identity is `sp-source` —
+only a cosmetic one, and duplicate titles within a book are a publish-time
+warning owned by v0.5.
+
+**The unit fakes mirror all of this.** `internal/sync/fake_test.go` trims and
+truncates on store, because a double kinder than the real API is worse than no
+double — the whole lesson of #22. It shares `storedTitle()` and the rune-aware
+truncation with production rather than reimplementing them, so the double cannot
+drift from what the planner believes. Making the fake honest is what surfaced
+the title defect in the first place, plus one unit test that had encoded the
+kinder behaviour.
 
 ## Module layout
 

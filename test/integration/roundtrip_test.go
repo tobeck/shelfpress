@@ -412,26 +412,27 @@ func TestPriorityRoundTrip(t *testing.T) {
 	})
 }
 
-// TestLongTitleBreaksIdempotency proves a rule-5 violation against a live
-// instance: a document whose title exceeds 191 characters is rewritten on
-// every run, forever.
+// TestLongTitleSyncIsIdempotent is the live regression for #38.
 //
-// BookStack truncates the stored title; the planner compares the full title
-// against the truncated one, they never match, and "title changed" is emitted
-// every time. This is the same shape as #22 — a comparison against a value
-// the API quietly rewrote — and the honest unit fake surfaces it too.
+// BookStack truncates a stored page title at 191 characters. The planner used
+// to compare the document's full title against the truncated one, so they never
+// matched and "title changed" was emitted on every run — a rule 5 violation,
+// and the same shape as #22: comparing against a value the API quietly
+// rewrote. Titles are now compared in the form BookStack stores.
 //
-// Left asserting the *defect*, not the fix: repairing it is a design decision
-// (truncate before comparing, or warn and skip) tracked separately. When it is
-// fixed, invert this test — BookStack's truncation will not have changed.
-func TestLongTitleBreaksIdempotency(t *testing.T) {
+// BookStack's truncation itself has not changed, and is still pinned by
+// TestTitleRoundTrip.
+func TestLongTitleSyncIsIdempotent(t *testing.T) {
 	client := newClient(t)
 
-	// 192-255 characters: past the 191 truncation point but inside the 255
+	// 192-255 characters: past the truncation point but inside the 255
 	// validation limit, which is the band where BookStack silently truncates
-	// instead of rejecting. Over 255 is a 422, which fails loudly and is
-	// therefore not this defect.
+	// instead of rejecting with a 422.
 	longTitle := strings.Repeat("Decision ", 24) + "End" // 219 characters
+	if n := len([]rune(longTitle)); n <= maxFieldLen || n >= 256 {
+		t.Fatalf("fixture title must be between %d and 255 characters, got %d", maxFieldLen+1, n)
+	}
+
 	root := fixture(t, map[string]string{
 		"0001-long-title.md": "# " + longTitle + "\n\nBody.\n",
 	})
@@ -440,17 +441,13 @@ func TestLongTitleBreaksIdempotency(t *testing.T) {
 	cleanupShelf(t, client, cfg)
 
 	if first := syncDocs(t, client, cfg); first.IsEmpty() {
-		t.Fatal("first sync planned nothing")
+		t.Fatal("first sync planned nothing, want a page created")
 	}
 
 	second := planDocs(t, client, cfg)
-	if second.IsEmpty() {
-		t.Fatal("second sync is idempotent — the long-title defect is fixed, " +
-			"so invert this test and close the follow-up issue")
+	if !second.IsEmpty() {
+		t.Errorf("second sync is not idempotent: %s", describeOps(second))
 	}
-
-	t.Logf("confirmed defect: a %d-character title replans as %s",
-		len([]rune(longTitle)), describeOps(second))
 }
 
 // TestLongPathSyncIsIdempotent is the live regression for #39.

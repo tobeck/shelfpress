@@ -585,3 +585,118 @@ func TestIdentityCollisionIsRefused(t *testing.T) {
 		t.Errorf("error does not identify the pages: %v", err)
 	}
 }
+
+// TestStoredTitle pins the normalisation title comparisons depend on.
+func TestStoredTitle(t *testing.T) {
+	tests := []struct {
+		name  string
+		title string
+		want  string
+	}{
+		{"short title is unchanged", "Use Quarkus", "Use Quarkus"},
+		{"surrounding whitespace is trimmed", "  Use Quarkus\t", "Use Quarkus"},
+		{"interior whitespace survives", "Use\tQuarkus", "Use\tQuarkus"},
+		{"exactly at the limit", strings.Repeat("T", MaxFieldLen), strings.Repeat("T", MaxFieldLen)},
+		{"one over is truncated", strings.Repeat("T", MaxFieldLen+1), strings.Repeat("T", MaxFieldLen)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := storedTitle(tt.title); got != tt.want {
+				t.Errorf("storedTitle(%q) = %q, want %q", tt.title, got, tt.want)
+			}
+		})
+	}
+
+	t.Run("truncation is rune-aware", func(t *testing.T) {
+		got := storedTitle(strings.Repeat("é", MaxFieldLen+10))
+		if len([]rune(got)) != MaxFieldLen {
+			t.Errorf("got %d runes, want %d", len([]rune(got)), MaxFieldLen)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("produced invalid UTF-8: %q", got)
+		}
+	})
+}
+
+// TestLongTitleIsIdempotent is the regression for #38.
+//
+// BookStack truncates a stored title at MaxFieldLen. The planner compared the
+// document's full title against the truncated one, so they never matched and
+// "title changed" was emitted on every run — a rule 5 violation.
+func TestLongTitleIsIdempotent(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+
+	// In the silent-truncation band: past MaxFieldLen but under BookStack's
+	// 255-character validation limit, which rejects rather than truncates.
+	long := strings.Repeat("Decision ", 24) + "End"
+	if n := len([]rune(long)); n <= MaxFieldLen || n >= 256 {
+		t.Fatalf("fixture title must be between %d and 255 characters, got %d", MaxFieldLen+1, n)
+	}
+
+	docs := []scan.Document{doc("docs/decisions/0001-x.md", long, "body", 1)}
+
+	first, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("first Plan() error = %v", err)
+	}
+	if _, err := NewApplier(f).Apply(context.Background(), first); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	second, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("second Plan() error = %v", err)
+	}
+	if !second.IsEmpty() {
+		t.Errorf("second plan is not empty: %v", kinds(second))
+	}
+}
+
+// TestChangedLongTitleStillUpdatesOnce guards the other direction: the fix must
+// not make long titles un-updatable. Two titles sharing their first MaxFieldLen
+// characters are indistinguishable to BookStack and correctly produce no
+// update; a change visible within the limit must produce exactly one.
+func TestChangedLongTitleStillUpdatesOnce(t *testing.T) {
+	prefix := strings.Repeat("A", MaxFieldLen-5)
+
+	tests := []struct {
+		name    string
+		stored  string
+		updated string
+		wantOps int
+	}{
+		{
+			name:    "change inside the limit updates once",
+			stored:  prefix + "aaaaaaaaaa",
+			updated: prefix + "zzzzzzzzzz",
+			wantOps: 1,
+		},
+		{
+			name:    "change only beyond the limit is invisible to BookStack",
+			stored:  prefix + "aaaaa" + strings.Repeat("x", 40),
+			updated: prefix + "aaaaa" + strings.Repeat("y", 40),
+			wantOps: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFake()
+			book := f.withBook(testShelf)
+			f.withShelf(testShelf, book)
+			f.withPage(book.ID, tt.stored, "docs/decisions/0001-x.md", "body", 1)
+
+			plan, err := NewPlanner(f, testConfig()).Plan(context.Background(),
+				[]scan.Document{doc("docs/decisions/0001-x.md", tt.updated, "body", 1)})
+			if err != nil {
+				t.Fatalf("Plan() error = %v", err)
+			}
+			if got := len(plan.Ops); got != tt.wantOps {
+				t.Errorf("got %d ops %v, want %d", got, kinds(plan), tt.wantOps)
+			}
+		})
+	}
+}
