@@ -30,6 +30,14 @@ func doc(source, title, body string, priority int) scan.Document {
 	return scan.Document{SourcePath: source, Title: title, Body: body, Priority: priority}
 }
 
+// docIn is doc with an explicit book, as scan produces for a file inside a
+// subdirectory.
+func docIn(book, source, title, body string, priority int) scan.Document {
+	d := doc(source, title, body, priority)
+	d.BookName = book
+	return d
+}
+
 // kinds lists the operation kinds in a plan, in order.
 func kinds(p Plan) []OpKind {
 	out := make([]OpKind, len(p.Ops))
@@ -698,5 +706,112 @@ func TestChangedLongTitleStillUpdatesOnce(t *testing.T) {
 				t.Errorf("got %d ops %v, want %d", got, kinds(plan), tt.wantOps)
 			}
 		})
+	}
+}
+
+// TestPlanCreatesOneBookPerLayoutBook covers the planner half of #43: several
+// books in one run, each created once and each shelved.
+func TestPlanCreatesOneBookPerLayoutBook(t *testing.T) {
+	f := newFake()
+
+	docs := []scan.Document{
+		docIn("Backend", "docs/backend/0001-quarkus.md", "Use Quarkus", "body", 1),
+		docIn("Backend", "docs/backend/0002-kafka.md", "Use Kafka", "body", 2),
+		docIn("Ui", "docs/ui/0001-vue.md", "Use VueJS", "body", 1),
+	}
+
+	plan, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+
+	var created []string
+	shelved := 0
+	for _, op := range plan.Ops {
+		switch op.Kind {
+		case OpCreateBook:
+			created = append(created, op.Book.Name)
+		case OpUpdateShelfBooks:
+			shelved++
+		}
+	}
+
+	want := []string{"Backend", "Ui"}
+	if len(created) != len(want) {
+		t.Fatalf("created books %v, want %v", created, want)
+	}
+	for i := range want {
+		if created[i] != want[i] {
+			t.Errorf("created books %v, want %v (stable, sorted order)", created, want)
+		}
+	}
+	if shelved != len(want) {
+		t.Errorf("got %d shelf-membership ops, want one per book (%d)", shelved, len(want))
+	}
+
+	// Each page must land in its own book, not all in the first one.
+	for _, op := range plan.Ops {
+		if op.Kind != OpCreatePage {
+			continue
+		}
+		wantBook := "Backend"
+		if strings.Contains(op.Detail, "/ui/") {
+			wantBook = "Ui"
+		}
+		if op.BookName != wantBook {
+			t.Errorf("page %s targets book %q, want %q", op.Detail, op.BookName, wantBook)
+		}
+	}
+}
+
+// TestPlanIsIdempotentAcrossBooks is rule 5 for the mapping change: a second
+// sync of an unchanged mixed-layout tree must plan nothing, including no
+// repeated book creation or shelf-membership write.
+func TestPlanIsIdempotentAcrossBooks(t *testing.T) {
+	f := newFake()
+
+	docs := []scan.Document{
+		docIn("Backend", "docs/backend/0001-quarkus.md", "Use Quarkus", "body", 1),
+		docIn("Ui", "docs/ui/0001-vue.md", "Use VueJS", "body", 1),
+		docIn("Top Level", "docs/0001-top.md", "Top Level", "body", 1),
+	}
+
+	first, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("first Plan() error = %v", err)
+	}
+	if _, err := NewApplier(f).Apply(context.Background(), first); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	second, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("second Plan() error = %v", err)
+	}
+	if !second.IsEmpty() {
+		t.Errorf("second plan is not empty: %v", kinds(second))
+	}
+}
+
+// TestPlanFallsBackToShelfBookForUnnamedDocs keeps the v0.1 flat-layout
+// behaviour: documents with no book of their own go into a book named for the
+// shelf, which is the layout every existing user has.
+func TestPlanFallsBackToShelfBookForUnnamedDocs(t *testing.T) {
+	f := newFake()
+
+	docs := []scan.Document{doc("docs/decisions/0001-x.md", "X", "body", 1)}
+
+	plan, err := NewPlanner(f, testConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+
+	for _, op := range plan.Ops {
+		if op.Kind == OpCreateBook && op.Book.Name != testShelf {
+			t.Errorf("created book %q, want the shelf name %q", op.Book.Name, testShelf)
+		}
+		if op.Kind == OpCreatePage && op.BookName != testShelf {
+			t.Errorf("page targets book %q, want the shelf name %q", op.BookName, testShelf)
+		}
 	}
 }

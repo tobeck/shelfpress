@@ -112,3 +112,37 @@ func TestFrontmatterTitle(t *testing.T) {
 		})
 	}
 }
+
+func TestTitleFromDirName(t *testing.T) {
+	tests := []struct {
+		name string
+		want string
+	}{
+		{"backend", "Backend"},
+		{"data_platform", "Data Platform"},
+		{"web-ui", "Web Ui"},
+
+		// Case the author typed is preserved rather than guessed at: "UI"
+		// stays "UI", while "ui" becomes "Ui". Inferring that "ui" means an
+		// acronym would also have to decide about "api", "ios" and every
+		// project-specific abbreviation.
+		{"ui", "Ui"},
+		{"UI", "UI"},
+		{"API", "API"},
+
+		// Unlike a filename, a numeric prefix is kept: a numbered directory
+		// is a grouping the author chose to number, where a file's NNNN-
+		// prefix carries ordering that becomes the page priority instead.
+		{"0001-backend", "0001 Backend"},
+
+		{"", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := TitleFromDirName(tt.name); got != tt.want {
+				t.Errorf("TitleFromDirName(%q) = %q, want %q", tt.name, got, tt.want)
+			}
+		})
+	}
+}

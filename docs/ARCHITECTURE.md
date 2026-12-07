@@ -153,14 +153,14 @@ docs/decisions/
 ├── backend/
 │   ├── 0001-use-quarkus.md
 │   └── 0002-use-kafka.md
-└── ui/
+└── web-ui/
     └── 0001-use-vuejs.md
 
 Shelf "Architecture Decisions"
 ├── Book "Backend"
 │   ├── Page "Use Quarkus"
 │   └── Page "Use Kafka"
-└── Book "UI"
+└── Book "Web Ui"
     └── Page "Use VueJS"
 ```
 
@@ -181,8 +181,8 @@ root files become their own books, all on the same shelf. No layout is an error.
 
 Nested subdirectories deeper than one level are flattened into the top-level
 subdirectory's book, with the relative path retained in the `sp-source` tag.
-(Chapters are deliberately unused in v0.1; they are the natural future home for
-deeper nesting.)
+(Chapters remain deliberately unused before v1.0; they are the natural future
+home for deeper nesting.)
 
 ### Naming
 
@@ -190,7 +190,24 @@ deeper nesting.)
   filename with the `NNNN-` numeric prefix stripped and dashes turned into spaces,
   title-cased.
 - Book name for a subdirectory: directory name, dashes/underscores to spaces,
-  title-cased.
+  each word capitalised. **Case the author typed is preserved** rather than
+  guessed at: `UI/` gives "UI", `ui/` gives "Ui". Inferring that `ui` means an
+  acronym would also have to decide about `api`, `ios` and every
+  project-specific abbreviation, so it does not try.
+  A numeric prefix is **kept** for a directory (`0001-backend` → "0001
+  Backend"), unlike a filename, where the `NNNN-` prefix carries ordering that
+  becomes the page priority instead.
+- Book name for a loose root file: the document's own title, so the book
+  matches the single page inside it.
+- Book names are normalised the same way page titles are — see
+  [Comparison happens in the form BookStack stores](#comparison-happens-in-the-form-bookstack-stores).
+  The applier resolves a book by name, so a name planned in one form and stored
+  in another makes a page creation fail to find its book. A loose file whose
+  title exceeds 191 characters is exactly that case.
+- Two directory names can humanise to the same book name (`web-ui` and `web_ui`
+  both give "Web Ui"), which merges their pages into one book. Nothing is lost,
+  since identity is `sp-source` rather than the book, but `scan` warns so it
+  does not happen silently. A warning never blocks a publish.
 - Page `priority` is set from the MADR `NNNN` prefix where present, so BookStack
   orders ADRs the way the repo numbers them.
 

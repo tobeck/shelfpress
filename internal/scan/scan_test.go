@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -102,32 +103,135 @@ func TestWalkUppercaseExtension(t *testing.T) {
 	}
 }
 
-func TestWalkSkipsSubdirectoriesWithWarning(t *testing.T) {
+func TestWalkAppliesTheMappingRules(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  map[string]string // SourcePath -> BookName
+	}{
+		{
+			name: "flat root: every file is its own book",
+			files: map[string]string{
+				"0001-use-quarkus.md": "# Use Quarkus\n",
+				"0002-use-kafka.md":   "# Use Kafka\n",
+			},
+			want: map[string]string{
+				"0001-use-quarkus.md": "Use Quarkus",
+				"0002-use-kafka.md":   "Use Kafka",
+			},
+		},
+		{
+			name: "subdirectory becomes one book",
+			files: map[string]string{
+				"backend/0001-use-quarkus.md": "# Use Quarkus\n",
+				"backend/0002-use-kafka.md":   "# Use Kafka\n",
+			},
+			want: map[string]string{
+				"backend/0001-use-quarkus.md": "Backend",
+				"backend/0002-use-kafka.md":   "Backend",
+			},
+		},
+		{
+			name: "mixed tree applies both rules",
+			files: map[string]string{
+				"0001-top.md":         "# Top Level\n",
+				"backend/0001-sub.md": "# Sub Decision\n",
+				"ui/0001-vue.md":      "# Use VueJS\n",
+			},
+			want: map[string]string{
+				"0001-top.md":         "Top Level",
+				"backend/0001-sub.md": "Backend",
+				// "Ui", not "UI": capitalisation upper-cases the first rune
+				// and leaves the rest alone, which is what preserves
+				// acronyms an author actually typed ("UI/" stays "UI").
+				// Guessing that "ui" means an acronym would also have to
+				// guess about "api", "ios" and every project-specific
+				// abbreviation. See ARCHITECTURE.md "Naming".
+				"ui/0001-vue.md": "Ui",
+			},
+		},
+		{
+			name: "deeper nesting flattens into the top-level book",
+			files: map[string]string{
+				"backend/0001-a.md":           "# A\n",
+				"backend/deep/0002-b.md":      "# B\n",
+				"backend/deep/more/0003-c.md": "# C\n",
+			},
+			want: map[string]string{
+				"backend/0001-a.md":           "Backend",
+				"backend/deep/0002-b.md":      "Backend",
+				"backend/deep/more/0003-c.md": "Backend",
+			},
+		},
+		{
+			name: "directory names are humanised",
+			files: map[string]string{
+				"data_platform/0001-a.md": "# A\n",
+				"web-ui/0001-b.md":        "# B\n",
+			},
+			want: map[string]string{
+				"data_platform/0001-a.md": "Data Platform",
+				"web-ui/0001-b.md":        "Web Ui",
+			},
+		},
+		{
+			name: "a directory holding no markdown produces no book",
+			files: map[string]string{
+				"0001-top.md":        "# Top\n",
+				"assets/diagram.png": "not markdown",
+			},
+			want: map[string]string{"0001-top.md": "Top"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := fixture(t, tt.files)
+
+			var warnings []string
+			docs, err := Walk(Options{
+				Root:  root,
+				Warnf: func(format string, _ ...any) { warnings = append(warnings, format) },
+			})
+			if err != nil {
+				t.Fatalf("Walk() error = %v", err)
+			}
+
+			got := make(map[string]string, len(docs))
+			for _, doc := range docs {
+				got[doc.SourcePath] = doc.BookName
+			}
+
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for source, wantBook := range tt.want {
+				if got[source] != wantBook {
+					t.Errorf("%s -> book %q, want %q", source, got[source], wantBook)
+				}
+			}
+
+			// No layout is an error, and none of these warrants a warning.
+			if len(warnings) != 0 {
+				t.Errorf("got warnings %v, want none", warnings)
+			}
+		})
+	}
+}
+
+func TestWalkIgnoresDotDirectories(t *testing.T) {
 	root := fixture(t, map[string]string{
-		"0001-top.md":         "# Top\n",
-		"backend/0001-sub.md": "# Sub\n",
-		"ui/":                 "",
+		"0001-top.md":          "# Top\n",
+		".git/0001-hidden.md":  "# Hidden\n",
+		".obsidian/0002-ob.md": "# Obsidian\n",
 	})
 
-	var warnings []string
-	docs, err := Walk(Options{
-		Root:  root,
-		Warnf: func(format string, _ ...any) { warnings = append(warnings, format) },
-	})
+	docs, err := Walk(Options{Root: root})
 	if err != nil {
 		t.Fatalf("Walk() error = %v", err)
 	}
-
 	if got := sourcePaths(docs); len(got) != 1 || got[0] != "0001-top.md" {
 		t.Errorf("got %v, want only the top-level file", got)
-	}
-	if len(warnings) != 2 {
-		t.Errorf("got %d warnings, want one per skipped subdirectory", len(warnings))
-	}
-	for _, w := range warnings {
-		if !strings.Contains(w, "v0.3") {
-			t.Errorf("warning %q should say when directory support arrives", w)
-		}
 	}
 }
 
@@ -331,5 +435,48 @@ func TestWalkPreservesParsedFields(t *testing.T) {
 	}
 	if strings.Contains(doc.Body, "status: accepted") {
 		t.Errorf("Body still contains frontmatter: %q", doc.Body)
+	}
+}
+
+// TestWalkWarnsOnCollidingBookNames covers the one layout case that deserves
+// a notice: two directory names that humanise to the same book name merge
+// their pages into one book.
+//
+// Nothing is lost — identity is sp-source, not the book name — but a user who
+// expected two books should hear about it. A warning never blocks a publish.
+func TestWalkWarnsOnCollidingBookNames(t *testing.T) {
+	root := fixture(t, map[string]string{
+		"web-ui/0001-a.md": "# A\n",
+		"web_ui/0001-b.md": "# B\n",
+	})
+
+	var warnings []string
+	docs, err := Walk(Options{
+		Root: root,
+		Warnf: func(format string, args ...any) {
+			warnings = append(warnings, fmt.Sprintf(format, args...))
+		},
+	})
+	if err != nil {
+		t.Fatalf("Walk() error = %v", err)
+	}
+
+	// Both files are still published, into the one shared book.
+	if len(docs) != 2 {
+		t.Fatalf("got %d documents, want 2", len(docs))
+	}
+	for _, doc := range docs {
+		if doc.BookName != "Web Ui" {
+			t.Errorf("%s -> book %q, want %q", doc.SourcePath, doc.BookName, "Web Ui")
+		}
+	}
+
+	if len(warnings) != 1 {
+		t.Fatalf("got %d warnings %v, want exactly 1", len(warnings), warnings)
+	}
+	for _, want := range []string{"web-ui", "web_ui", "Web Ui"} {
+		if !strings.Contains(warnings[0], want) {
+			t.Errorf("warning %q does not mention %q", warnings[0], want)
+		}
 	}
 }

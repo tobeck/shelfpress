@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"sort"
 	"strings"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 )
 
 // TestSyncCreatesShelfBookAndPages is the harness's end-to-end proof: a
-// markdown tree becomes a shelf, a book, and pages, with the identity tags
+// markdown tree becomes a shelf, books, and pages, with the identity tags
 // that let a later run recognise its own content.
 //
 // Every assertion reads back from the live API rather than trusting the
@@ -38,22 +39,22 @@ func TestSyncCreatesShelfBookAndPages(t *testing.T) {
 		requireTag(t, shelf.Tags, sync.TagRepo, cfg.Repo)
 	})
 
-	t.Run("book is on the shelf", func(t *testing.T) {
+	t.Run("each loose file gets its own book on the shelf", func(t *testing.T) {
+		// Mapping rule: a file directly under the root becomes its own book
+		// holding one page, named from the document's title. These two files
+		// are both loose, so they produce two books — not one book named for
+		// the shelf, which is what v0.1 did before the mapping rules landed.
 		shelf := findShelf(t, client, cfg.Shelf)
-		// v0.1 maps the whole flat directory to one book named for the shelf.
-		var found bool
+
+		names := make([]string, 0, len(shelf.Books))
 		for _, book := range shelf.Books {
-			if book.Name == cfg.Shelf {
-				found = true
-				break
-			}
+			names = append(names, book.Name)
 		}
-		if !found {
-			names := make([]string, 0, len(shelf.Books))
-			for _, book := range shelf.Books {
-				names = append(names, book.Name)
-			}
-			t.Errorf("shelf holds books %v, want one named %q", names, cfg.Shelf)
+		sort.Strings(names)
+
+		want := []string{"Use Kafka", "Use Quarkus"}
+		if strings.Join(names, "|") != strings.Join(want, "|") {
+			t.Errorf("shelf holds books %v, want %v", names, want)
 		}
 	})
 
