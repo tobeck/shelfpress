@@ -37,6 +37,8 @@ var opLabel = map[sync.OpKind]string{
 	sync.OpCreatePage:       "create page",
 	sync.OpUpdatePage:       "update page",
 	sync.OpUpdateShelfBooks: "shelve book",
+	sync.OpDeletePage:       "delete page",
+	sync.OpDeleteBook:       "delete book",
 }
 
 // summaryOrder fixes the order kinds appear in a summary line. Ranging over
@@ -47,12 +49,19 @@ var summaryOrder = []sync.OpKind{
 	sync.OpCreatePage,
 	sync.OpUpdatePage,
 	sync.OpUpdateShelfBooks,
+	sync.OpDeletePage,
+	sync.OpDeleteBook,
 }
 
 // PlanOptions controls how a plan is rendered.
 type PlanOptions struct {
 	// DryRun states that nothing will be written.
 	DryRun bool
+
+	// Prune states whether orphaned pages will be deleted, so the report can
+	// say what is about to happen to them rather than leaving the user to
+	// infer it from the flags they passed.
+	Prune bool
 }
 
 // Plan renders a pending plan.
@@ -63,7 +72,7 @@ func Plan(w io.Writer, p sync.Plan, opts PlanOptions) error {
 
 	if p.IsEmpty() {
 		b.WriteString("\nNo changes: BookStack already matches the repository.\n")
-		writeOrphans(&b, p)
+		writeOrphans(&b, p, opts)
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
@@ -78,7 +87,7 @@ func Plan(w io.Writer, p sync.Plan, opts PlanOptions) error {
 		b.WriteString("Dry run — nothing was written.\n")
 	}
 
-	writeOrphans(&b, p)
+	writeOrphans(&b, p, opts)
 
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -140,8 +149,13 @@ func writeOp(b *strings.Builder, op sync.Op) {
 	b.WriteString("\n")
 }
 
-// writeOrphans lists managed pages whose source file is gone.
-func writeOrphans(b *strings.Builder, p sync.Plan) {
+// writeOrphans lists managed pages whose source file is gone, and says what
+// is going to happen to them.
+//
+// The wording has to distinguish three situations a user genuinely cares
+// about: a deletion that already happened, one that is about to, and one that
+// is being declined. Reporting all three as "orphans" tells them nothing.
+func writeOrphans(b *strings.Builder, p sync.Plan, opts PlanOptions) {
 	if len(p.Unmanaged) == 0 {
 		return
 	}
@@ -150,7 +164,15 @@ func writeOrphans(b *strings.Builder, p sync.Plan) {
 	for _, o := range p.Unmanaged {
 		fmt.Fprintf(b, "  %s — was %s\n", o.Title, o.SourcePath)
 	}
-	b.WriteString("Left in place. Removing them automatically arrives in v0.3.\n")
+
+	switch {
+	case !opts.Prune:
+		b.WriteString("Left in place: pruning is disabled (--no-prune).\n")
+	case opts.DryRun:
+		b.WriteString("Would be deleted. BookStack keeps deleted pages in its recycle bin.\n")
+	default:
+		b.WriteString("Deleted. BookStack keeps deleted pages in its recycle bin.\n")
+	}
 }
 
 // summarise renders the per-kind counts in a fixed order.
@@ -159,7 +181,14 @@ func summarise(counts map[sync.OpKind]int, total int) string {
 
 	for _, kind := range summaryOrder {
 		if n := counts[kind]; n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", n, opLabel[kind]))
+			label, ok := opLabel[kind]
+			if !ok {
+				// Falling back to the kind keeps a new operation visible in
+				// the summary instead of rendering "1 change (1 )", which is
+				// what an unmapped kind produced before.
+				label = string(kind)
+			}
+			parts = append(parts, fmt.Sprintf("%d %s", n, label))
 		}
 	}
 

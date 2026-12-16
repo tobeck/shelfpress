@@ -18,6 +18,7 @@ func testFlags(t *testing.T, set map[string]string) *pflag.FlagSet {
 	fs.String("shelf", "", "")
 	fs.String("repo", "", "")
 	fs.Bool("prune", true, "")
+	fs.Bool("no-prune", false, "")
 	fs.Bool("dry-run", false, "")
 	fs.String("format", "", "")
 	fs.String("output-file", "", "")
@@ -254,5 +255,39 @@ func TestExplicitShelfSurvives(t *testing.T) {
 	}
 	if cfg.Shelf != "Explicit Shelf" {
 		t.Errorf("Shelf = %q, want the configured value to survive the fallback", cfg.Shelf)
+	}
+}
+
+func TestPruneFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default is on", nil, true},
+		{"--prune keeps it on", []string{"--prune"}, true},
+		{"--no-prune turns it off", []string{"--no-prune"}, false},
+		{"--prune=false turns it off", []string{"--prune=false"}, false},
+
+		// A contradictory instruction resolves to the safe reading: the one
+		// that deletes nothing.
+		{"--no-prune wins over --prune", []string{"--prune", "--no-prune"}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := testFlags(t, nil)
+			if err := fs.Parse(tt.args); err != nil {
+				t.Fatalf("parsing %v: %v", tt.args, err)
+			}
+
+			cfg, err := Load(Options{Dir: t.TempDir(), Flags: fs})
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Prune != tt.want {
+				t.Errorf("Prune = %v, want %v", cfg.Prune, tt.want)
+			}
+		})
 	}
 }

@@ -296,9 +296,18 @@ slashes, spaces and unicode in a value. This is the finding that matters most:
 `sp-source` carries a repo-relative path and is how a page is matched to a file,
 so a mangled path would orphan pages on rename. It is not mangled.
 
-**Tag `order` is ignored on input.** Every tag comes back `order: 0`, and the
-array is returned in the order it was sent — not alphabetised. shelfpress must
-never encode meaning in tag order.
+**Tag `order` is ignored on input, and tag order is not stable.** Every tag
+comes back `order: 0`. The array is *not* returned in the order it was sent:
+on a fresh instance it happened to match, but on an instance that had already
+seen an `sp-source` tag the same page returned `sp-source` last — BookStack
+orders by something tied to tag-name reuse across the instance, not by the
+request. shelfpress must never encode meaning in tag order, and
+`Tags.Get` looks tags up by name for exactly this reason.
+
+This one was recorded wrongly at first: #29 claimed insertion order was
+preserved, because every observation had been made against a freshly created
+instance. It is a good illustration of why a finding needs the conditions it
+was observed under, not just a version number.
 
 **Duplicate and case-differing tag names are both stored.** `sp-source` and
 `SP-SOURCE` coexist on one page. `Tags.Get` matches case-insensitively and

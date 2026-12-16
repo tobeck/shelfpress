@@ -46,6 +46,8 @@ const (
 	OpCreatePage       OpKind = "create-page"
 	OpUpdatePage       OpKind = "update-page"
 	OpUpdateShelfBooks OpKind = "update-shelf-books"
+	OpDeletePage       OpKind = "delete-page"
+	OpDeleteBook       OpKind = "delete-book"
 )
 
 // Op is a single change to make in BookStack.
@@ -110,6 +112,10 @@ type Orphan struct {
 	PageID     int
 	Title      string
 	SourcePath string
+
+	// BookID is the book holding the page, so the planner can tell when a
+	// prune leaves a book empty.
+	BookID int
 }
 
 // IsEmpty reports whether the plan would change nothing.

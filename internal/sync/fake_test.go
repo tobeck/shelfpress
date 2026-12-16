@@ -24,6 +24,9 @@ type fakeClient struct {
 
 	// err, when set, is returned by the matching method.
 	errListShelves error
+
+	deletedPageIDs []int
+	deletedBookIDs []int
 	errListBooks   error
 	errSearch      error
 	errCreatePage  error
@@ -162,6 +165,7 @@ func (f *fakeClient) CreateBook(_ context.Context, in bookstack.BookInput) (book
 
 func (f *fakeClient) DeleteBook(_ context.Context, id int) error {
 	f.record("DeleteBook(%d)", id)
+	f.deletedBookIDs = append(f.deletedBookIDs, id)
 	return nil
 }
 
@@ -248,6 +252,13 @@ func (f *fakeClient) UpdatePage(_ context.Context, id int, in bookstack.PageInpu
 
 func (f *fakeClient) DeletePage(_ context.Context, id int) error {
 	f.record("DeletePage(%d)", id)
+	f.deletedPageIDs = append(f.deletedPageIDs, id)
+	for i, p := range f.pages {
+		if p.ID == id {
+			f.pages = append(f.pages[:i], f.pages[i+1:]...)
+			break
+		}
+	}
 	return nil
 }
 
@@ -276,3 +287,9 @@ func (f *fakeClient) SearchPagesByTag(_ context.Context, name, value string) ([]
 	}
 	return out, nil
 }
+
+// deletedPages lists the page IDs the fake was asked to delete.
+func (f *fakeClient) deletedPages() []int { return f.deletedPageIDs }
+
+// deletedBooks lists the book IDs the fake was asked to delete.
+func (f *fakeClient) deletedBooks() []int { return f.deletedBookIDs }

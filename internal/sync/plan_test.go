@@ -815,3 +815,214 @@ func TestPlanFallsBackToShelfBookForUnnamedDocs(t *testing.T) {
 		}
 	}
 }
+
+// pruneConfig is testConfig with pruning enabled.
+func pruneConfig() config.Config {
+	cfg := testConfig()
+	cfg.Prune = true
+	return cfg
+}
+
+// TestPrunePlansDeleteForVanishedFile is the basic case: a managed page whose
+// source file is gone becomes a delete.
+func TestPrunePlansDeleteForVanishedFile(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+	gone := f.withPage(book.ID, "Use Redis", "docs/decisions/0003-use-redis.md", "body", 3)
+	kept := f.withPage(book.ID, "Use Kafka", "docs/decisions/0002-use-kafka.md", "body", 2)
+
+	docs := []scan.Document{doc("docs/decisions/0002-use-kafka.md", "Use Kafka", "body", 2)}
+
+	plan, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+
+	var deleted []int
+	for _, op := range plan.Ops {
+		if op.Kind == OpDeletePage {
+			deleted = append(deleted, op.ID)
+		}
+	}
+
+	if len(deleted) != 1 || deleted[0] != gone.ID {
+		t.Fatalf("deleted pages %v, want only the vanished page %d", deleted, gone.ID)
+	}
+	for _, id := range deleted {
+		if id == kept.ID {
+			t.Errorf("planned deletion of page %d, whose file is still present", kept.ID)
+		}
+	}
+}
+
+// TestNoPruneLeavesOrphansAlone covers the opt-out: with pruning off a
+// vanished file produces no operations, and is still reported.
+func TestNoPruneLeavesOrphansAlone(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+	f.withPage(book.ID, "Use Redis", "docs/decisions/0003-use-redis.md", "body", 3)
+
+	cfg := testConfig() // Prune is false
+	plan, err := NewPlanner(f, cfg).Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+
+	for _, op := range plan.Ops {
+		if op.Kind == OpDeletePage || op.Kind == OpDeleteBook {
+			t.Errorf("planned %s with pruning disabled", op.Kind)
+		}
+	}
+	if len(plan.Unmanaged) != 1 {
+		t.Errorf("got %d orphans, want 1 — they must still be reported", len(plan.Unmanaged))
+	}
+}
+
+// TestPruneNeverTouchesUnmanagedContent is CLAUDE.md rule 3, which is the
+// property that makes default-on deletion defensible.
+//
+// Untagged content, and content managed for a different repo, must survive a
+// prune — including when they sit in the same book as a page being deleted.
+func TestPruneNeverTouchesUnmanagedContent(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+
+	gone := f.withPage(book.ID, "Use Redis", "docs/decisions/0003-use-redis.md", "body", 3)
+	handWritten := f.withUntaggedPage(book.ID, "Runbook", nil)
+	foreign := f.withUntaggedPage(book.ID, "Other Repo Page", bookstack.Tags{
+		{Name: TagManagedBy, Value: ManagedByValue},
+		{Name: TagRepo, Value: "someone/else"},
+		{Name: TagSource, Value: "docs/decisions/0001-theirs.md"},
+	})
+
+	plan, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+	if _, err := NewApplier(f).Apply(context.Background(), plan); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	deleted := f.deletedPages()
+	if len(deleted) != 1 || deleted[0] != gone.ID {
+		t.Fatalf("deleted pages %v, want only the managed orphan %d", deleted, gone.ID)
+	}
+	for _, protected := range []bookstack.Page{handWritten, foreign} {
+		for _, id := range deleted {
+			if id == protected.ID {
+				t.Errorf("deleted page %d (%q), which shelfpress does not manage",
+					protected.ID, protected.Name)
+			}
+		}
+	}
+}
+
+// TestPruneDeletesBookOnlyWhenEmptied guards the book half: a book is removed
+// when the prune empties it, and kept when anything shelfpress does not manage
+// remains.
+func TestPruneDeletesBookOnlyWhenEmptied(t *testing.T) {
+	t.Run("book holding only the deleted page is removed", func(t *testing.T) {
+		f := newFake()
+		book := f.withBook("Retired")
+		f.withShelf(testShelf, book)
+		f.withPage(book.ID, "Old Decision", "docs/decisions/retired/0001-x.md", "body", 1)
+
+		plan, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("Plan() error = %v", err)
+		}
+		if _, err := NewApplier(f).Apply(context.Background(), plan); err != nil {
+			t.Fatalf("Apply() error = %v", err)
+		}
+
+		if got := f.deletedBooks(); len(got) != 1 || got[0] != book.ID {
+			t.Errorf("deleted books %v, want only the emptied book %d", got, book.ID)
+		}
+	})
+
+	t.Run("book still holding unmanaged content is kept", func(t *testing.T) {
+		f := newFake()
+		book := f.withBook("Shared")
+		f.withShelf(testShelf, book)
+		f.withPage(book.ID, "Old Decision", "docs/decisions/shared/0001-x.md", "body", 1)
+		f.withUntaggedPage(book.ID, "Someone's Runbook", nil)
+
+		plan, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("Plan() error = %v", err)
+		}
+		if _, err := NewApplier(f).Apply(context.Background(), plan); err != nil {
+			t.Fatalf("Apply() error = %v", err)
+		}
+
+		if got := f.deletedBooks(); len(got) != 0 {
+			t.Errorf("deleted books %v, want none — the book still holds content "+
+				"shelfpress does not manage", got)
+		}
+	})
+}
+
+// TestPruneOrdersPagesBeforeBooks matters because BookStack cannot remove a
+// book that still holds content.
+func TestPruneOrdersPagesBeforeBooks(t *testing.T) {
+	f := newFake()
+	book := f.withBook("Retired")
+	f.withShelf(testShelf, book)
+	f.withPage(book.ID, "A", "docs/decisions/retired/0001-a.md", "body", 1)
+	f.withPage(book.ID, "B", "docs/decisions/retired/0002-b.md", "body", 2)
+
+	plan, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("Plan() error = %v", err)
+	}
+
+	lastPage, firstBook := -1, -1
+	for i, op := range plan.Ops {
+		switch op.Kind {
+		case OpDeletePage:
+			lastPage = i
+		case OpDeleteBook:
+			if firstBook == -1 {
+				firstBook = i
+			}
+		}
+	}
+
+	if firstBook == -1 || lastPage == -1 {
+		t.Fatalf("want both page and book deletions, got %v", kinds(plan))
+	}
+	if firstBook < lastPage {
+		t.Errorf("book deletion at %d precedes a page deletion at %d: %v",
+			firstBook, lastPage, kinds(plan))
+	}
+}
+
+// TestPruneIsIdempotent: once the orphans are gone, a further sync plans
+// nothing (rule 5).
+func TestPruneIsIdempotent(t *testing.T) {
+	f := newFake()
+	book := f.withBook(testShelf)
+	f.withShelf(testShelf, book)
+	f.withPage(book.ID, "Use Redis", "docs/decisions/0003-use-redis.md", "body", 3)
+
+	docs := []scan.Document{doc("docs/decisions/0002-use-kafka.md", "Use Kafka", "body", 2)}
+
+	first, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("first Plan() error = %v", err)
+	}
+	if _, err := NewApplier(f).Apply(context.Background(), first); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	second, err := NewPlanner(f, pruneConfig()).Plan(context.Background(), docs)
+	if err != nil {
+		t.Fatalf("second Plan() error = %v", err)
+	}
+	if !second.IsEmpty() {
+		t.Errorf("second plan is not empty: %v", kinds(second))
+	}
+}

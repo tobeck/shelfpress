@@ -155,13 +155,27 @@ func TestTagRoundTrip(t *testing.T) {
 		t.Fatalf("got %d tags, want %d: %v", len(stored.Tags), len(sent), stored.Tags)
 	}
 
-	// Insertion order is preserved: the response is not alphabetised, so
-	// zz-last still precedes aa-first.
-	for i, want := range sent {
-		got := stored.Tags[i]
-		if got.Name != want.Name || got.Value != want.Value {
-			t.Errorf("tag[%d] = %q=%q, want %q=%q (order must be preserved as sent)",
-				i, got.Name, got.Value, want.Name, want.Value)
+	// Every tag comes back with its name and value intact. Order is asserted
+	// by name rather than by position: it is NOT insertion order.
+	//
+	// An earlier version of this test compared positionally and passed — but
+	// only on a freshly created instance. On an instance that had already
+	// seen an sp-source tag, the same page returned sp-source *last*, so
+	// BookStack is ordering by something tied to instance history (tag-name
+	// reuse) rather than by the order the tags were sent. Asserting position
+	// here would make the suite fail depending on how much the dev or CI
+	// instance had been used before it ran.
+	//
+	// shelfpress must therefore never depend on tag order, which is why
+	// Tags.Get looks a tag up by name.
+	for _, want := range sent {
+		got, ok := stored.Tags.Get(want.Name)
+		if !ok {
+			t.Errorf("tag %q is missing from %v", want.Name, stored.Tags)
+			continue
+		}
+		if got != want.Value {
+			t.Errorf("tag %q = %q, want %q", want.Name, got, want.Value)
 		}
 	}
 }
@@ -189,10 +203,10 @@ func TestTagOrderFieldIsIgnored(t *testing.T) {
 			t.Errorf("tag %q order = %d, want 0 (BookStack ignores the field on input)", tag.Name, tag.Order)
 		}
 	}
-	if len(stored.Tags) == 2 && stored.Tags[0].Name != "b-second" {
-		t.Errorf("tags came back as %q first; want insertion order (b-second), not the requested order field",
-			stored.Tags[0].Name)
-	}
+	// Deliberately no positional assertion: BookStack's tag order is not
+	// insertion order and varies with instance history (see
+	// TestTagRoundTrip). What matters is that the explicit `order` field was
+	// ignored, asserted above.
 }
 
 // TestTagValueTruncatedAt191 pins the silent truncation that threatens
